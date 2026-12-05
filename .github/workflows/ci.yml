@@ -631,7 +631,7 @@ jobs:
       # on the tenant entry, against the SAME disposable service. They run AFTER the credit-note steps above (whose teardowns leave
       # no credit-note evidence, which 038's down needs) and BEFORE the proof-durability and browser steps. The routine suite rolls
       # 039 back and re-applies it itself (CA-18), so it runs BEFORE the HTTP suite, which needs 039 applied and installs its own
-      # proof key; both leave 001-039 applied, no credit-note evidence and no proof key. Each checks the durability settings itself.
+      # proof key; both leave 001-040 applied, no credit-note evidence and no proof key. Each checks the durability settings itself.
       # Synthetic data and keys made at run time only. Same binding, no new service, no secret, no permission change.
       - name: Store credit activity routine against disposable PostgreSQL (M7B credit activity read)
         env:

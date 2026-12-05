@@ -443,19 +443,22 @@ const PINNED = {
   // the 039 bytes this stage writes. The file names are assembled at run time, as 038's are.
   [`039_m7b_store_${'credit'}_activity.up.sql`]: 'd72058b61d95c1cc68f278843a5e3b8aa41ca0b46c858e1f58589c58d8cf25a1',
   [`039_m7b_store_${'credit'}_activity.down.sql`]: '97250dff0e25d4b614992b3f2a986167d8a7d78663f5349a3b3ddeb2a2404b13',
+  // Migration 040: the four public-schema routines of 001 and 002 pin search_path (the Security Advisor's mutable search path).
+  '040_m6_public_function_search_path.up.sql': 'b3e510cf9bf307b8367037e80960989c36c3018e6a07ab0d242839ecc3b178eb',
+  '040_m6_public_function_search_path.down.sql': '251de5692662b0f9d2359719f6fdfa4a251482134c892a6c221d5a1e7af18f74',
 };
 
 const port = createNodeFsPort(ABS_DIR, REL_DIR);
 const descriptors = discoverMigrations(port);
 
-test('the migrations directory holds exactly the seventy-eight expected files', () => {
+test('the migrations directory holds exactly the eighty expected files', () => {
   const names = descriptors.map((d) => d.relPath.slice(`${REL_DIR}/`.length)).sort();
   assert.deepEqual(names, Object.keys(PINNED).sort());
 });
 
 test('every version pairs an up with a down, in stable numeric order', () => {
   const pairs = pairMigrations(descriptors);
-  assert.deepEqual(pairs.map((p) => p.version), ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015', '016', '017', '018', '019', '020', '021', '022', '023', '024', '025', '026', '027', '028', '029', '030', '031', '032', '033', '034', '035', '036', '037', '038', '039']);
+  assert.deepEqual(pairs.map((p) => p.version), ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015', '016', '017', '018', '019', '020', '021', '022', '023', '024', '025', '026', '027', '028', '029', '030', '031', '032', '033', '034', '035', '036', '037', '038', '039', '040']);
   for (const p of pairs) {
     assert.equal(p.up.direction, 'up');
     assert.equal(p.down.direction, 'down');

@@ -332,7 +332,7 @@ async function teardown() {
             'tmpos_invoice_void.issued_invoice_void'::regclass) and not g.tgisinternal) as triggers`;
       assert.deepEqual({ ...state }, {
         voids: 0, void_audits: 0, settings: 0, counters: 0, invoices: 0, issued_lines: 0, issued_drafts: 0, issue_audits: 0, subjects: 0, drafts: 0,
-        customers: 0, anchors: 0, latest: '039',
+        customers: 0, anchors: 0, latest: '040',
         triggers: ['trg_invoice_draft_immutable:A', 'trg_invoice_draft_line_terminal:A', 'trg_invoice_draft_terminal:A', 'trg_issued_invoice_commit_check:A',
           'trg_issued_invoice_guard:A', 'trg_issued_invoice_line_guard:A', 'trg_issued_invoice_line_truncate:A', 'trg_issued_invoice_truncate:A',
           'trg_issued_invoice_void_guard:A', 'trg_issued_invoice_void_truncate:A', 'trg_issued_invoice_void_credit_note_barrier:A', // 038's ALWAYS barrier

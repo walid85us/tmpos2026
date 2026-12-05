@@ -1360,7 +1360,7 @@ test('M7M-02b: the real startup preflight accepts the login after 018, and refus
     assert.deepEqual(await runtimePreflight(), { runtimeLogin: [], migrationLedger: [] },
       'postgresStartupPreflight.ts REQUIRED_MIGRATIONS and APPROVED_ROLE_GRANTS carry 018 (and, since P3-R1, 019 and 020; since P4, 021 and 022; since P6, 023; since P7, 024; since P8, 025; since M5-INVOICES-AUTH-P1, 026; since M7B-INVOICES-P1, 027 and 028; since M7B-INVOICES-P2, 029; since M7B-INVOICES-P2-R1, 030; since M7B-INVOICES-P1-R3, 031; since M7B-INVOICES-P1-R4, 032; since M7B-INVOICES-DISCARD-P1, 033; since M7B-INVOICES-ISSUE-P1, 034)');
   } finally {
-    assert.deepEqual((await rollBackAbove(owner, MIG_DIR, '019')).rolledBack, ['039', '038', '037', '036', '035', '034', '033', '032', '031', '030', '029', '028', '027', '026', '025', '024', '023', '022', '021', '020'], 'newest first: 035, 034, 033, 032, 031, 030, 029, 028, 027, 026, 025, 024, 023, 022, 021, then 020');
+    assert.deepEqual((await rollBackAbove(owner, MIG_DIR, '019')).rolledBack, ['040', '039', '038', '037', '036', '035', '034', '033', '032', '031', '030', '029', '028', '027', '026', '025', '024', '023', '022', '021', '020'], 'newest first: 035, 034, 033, 032, 031, 030, 029, 028, 027, 026, 025, 024, 023, 022, 021, then 020');
   }
   assert.ok(preflightAt017 !== null, 'M7M-09 captured the 017-era answer');
   // 018 rolled back: both categories. The codes name categories, not grants; which grants moved (011's create and 017's

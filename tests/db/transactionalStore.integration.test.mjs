@@ -678,11 +678,31 @@ const insertRecord = (r) => observer`insert into tmpos_internal.idempotency_reco
 test('M6-PG-01: migration 006 applies on 001-005, refuses a destructive rollback, reverses cleanly and re-applies', async () => {
   assert.equal(applyReport.outcome, 'complete', `the trusted apply failed: ${applyReport.code}`);
   const ledger = await observer`select version, dirty from public.schema_migrations order by version`;
-  assert.deepEqual(ledger.map((r) => [r.version, r.dirty]), ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015', '016', '017', '018', '019', '020', '021', '022', '023', '024', '025', '026', '027', '028', '029', '030', '031', '032', '033', '034', '035', '036', '037', '038', '039'].map((v) => [v, false]),
+  assert.deepEqual(ledger.map((r) => [r.version, r.dirty]), ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015', '016', '017', '018', '019', '020', '021', '022', '023', '024', '025', '026', '027', '028', '029', '030', '031', '032', '033', '034', '035', '036', '037', '038', '039', '040'].map((v) => [v, false]),
     '001-006 are recorded clean in the ledger of the disposable database');
   await assertStorePosture('after the trusted apply');
   const [{ roles }] = await observer`select count(*)::int as roles from pg_catalog.pg_roles where rolname in ('tmpos_app', 'tmpos_audit_writer')`;
   assert.equal(roles, 2, 'no role was created or removed');
+  // Migration 040: the four public routines of 001 and 002 pin search_path, and the CHECK's routine still answers as before.
+  const pinned = await observer`select p.proname, p.proconfig from pg_catalog.pg_proc p where p.pronamespace = 'public'::regnamespace
+    and p.proname in ('audit_metadata_is_flat', 'reject_audit_event_mutation', 'set_platform_identity_updated_at', 'set_updated_at_timestamp') order by p.proname`;
+  assert.deepEqual(pinned.map((r) => [r.proname, r.proconfig]), ['audit_metadata_is_flat', 'reject_audit_event_mutation', 'set_platform_identity_updated_at',
+    'set_updated_at_timestamp'].map((n) => [n, ['search_path=pg_catalog, pg_temp']]), '040 pins each routine\'s search_path');
+  // A now() planted ahead of pg_catalog does not reach the updated_at trigger (without 040 it would stamp 2000-01-01);
+  // the schema, function and tenant row are rolled back with the transaction.
+  const sentinel = {};
+  let stamped;
+  await observer.begin(async (tx) => {
+    const shadow = `tmpos_m6_040_${randomBytes(4).toString('hex')}`;
+    await tx.unsafe(`create schema ${shadow};
+      create function ${shadow}.now() returns timestamptz language sql as $$ select timestamptz '2000-01-01 00:00:00+00' $$;
+      set local search_path = ${shadow}, pg_catalog, public;`).simple();
+    const [{ tenant_id }] = await tx`insert into public.tenant (display_name) values ('m6 040 probe') returning tenant_id`;
+    [{ stamped }] = await tx`update public.tenant set display_name = 'm6 040 probe 2' where tenant_id = ${tenant_id}
+      returning updated_at > timestamptz '2001-01-01 00:00:00+00' as stamped`;
+    throw sentinel;
+  }).catch((e) => { if (e !== sentinel) throw e; });
+  assert.equal(stamped, true, 'the updated_at trigger calls pg_catalog.now(), not a planted now() earlier on the caller\'s search_path');
 
   // The rollback refuses while it would destroy an undelivered event or a retained record — and drops nothing.
   const downInTransaction = () => observer.begin((tx) => tx.unsafe(DOWN_006).simple());

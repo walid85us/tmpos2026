@@ -8,7 +8,7 @@
 //   CA-18  039 up and down: ledger 001..039; 038's down fails (2BP01) while 039 is applied; 039's down leaves 038 unchanged (its
 //          catalog read before and after the down) and on its approved baseline (nineteen routine ACLs, the preflight's 038 lines),
 //          refuses (55000) on a baseline breach and on a 038 definition changed during it, and refuses, changing nothing, while 039
-//          is not applied; up again. (The preflight's refusal of a fake next row is the moved '040'
+//          is not applied; up again. (The preflight's refusal of a fake next row is the moved '041'
 //          fixture in productionEntryPreflight / tenantEntry, not repeated here.)
 //   CA-17  EXECUTE on the routine: tmpos_app only; the anchor: nobody; the preflight's approved grant list carries the routine.
 //   CA-19  read-only: STABLE, SECURITY DEFINER, pinned settings; a call assigns no transaction id, writes no row (audit_event
@@ -25,7 +25,7 @@
 //          second owner withdraws); active note: withdrawal null; a voided invoice's withdrawn notes appear.
 // (CA-12's long-name and control-character cases are not in this step's list; not covered here.)
 //
-// DISPOSABLE ONLY, DURABLE (CA-11 issues real credit notes, whose proofs need fsync on). Leaves 001-039 applied and no credit note,
+// DISPOSABLE ONLY, DURABLE (CA-11 issues real credit notes, whose proofs need fsync on). Leaves 001-040 applied and no credit note,
 // withdrawal, registration, credit-note audit row, customer, session, login or proof key of its own. Failure output carries only outcome
 // words, numbers, booleans and validated SQLSTATEs, never a key or database error text.
 import test from 'node:test';
@@ -637,8 +637,8 @@ test('CA-18: 039 up and down on the disposable database — ledger 001..039, 038
     // A failure after the down must not leave 039 missing for every later row; on the passing path 039 is back and this does nothing.
     if (!(await applied039())) await trustedApply('039').catch(seal('SCA 039 re-apply'));
   }
-  // Not repeated here: the preflight refusing a fake next ledger row is the '040' fixture moved by doc 18 §1 rule 5 into
-  // tests/db/productionEntryPreflight.integration.test.mjs and tests/db/tenantEntry.integration.test.mjs.
+  // Not repeated here: the preflight refusing a fake next ledger row is the '041' fixture (moved by doc 18 §1 rule 5 into
+  // tests/db/productionEntryPreflight.integration.test.mjs and tests/db/tenantEntry.integration.test.mjs; '041' since migration 040).
 });
 
 test('CA-17: EXECUTE on the routine is tmpos_app\'s only (anon, authenticated, tmpos_audit_writer, PUBLIC none); the anchor is executable by nobody; the preflight lists the routine', async () => {
