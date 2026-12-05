@@ -311,7 +311,7 @@ async function teardown() {
           where g.tgrelid in (${PAY_TABLE}::regclass, ${REV_TABLE}::regclass) and not g.tgisinternal) as triggers`;
       assert.deepEqual({ ...state }, {
         payments: 0, reversals: 0, payment_audits: 0, registrations: 0, registration_audits: 0, proof_keys: 0, registration_guards_always: true,
-        voids: 0, invoices: 0, drafts: 0, audits: 0, latest: '039',
+        voids: 0, invoices: 0, drafts: 0, audits: 0, latest: '040',
         triggers: ['trg_invoice_payment_credit_note_barrier:A', 'trg_invoice_payment_guard:A', 'trg_invoice_payment_reversal_guard:A', 'trg_invoice_payment_reversal_truncate:A', 'trg_invoice_payment_truncate:A'].join(','),
       }, 'no payment, reversal, registration, proof key or payment/registration audit record anywhere, nothing of this suite left, and every payment and registration guard ALWAYS again');
     });

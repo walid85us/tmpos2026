@@ -273,7 +273,7 @@ async function teardown() {
         (select max(version) from public.schema_migrations) as latest,
         (select checksum from public.schema_migrations where version = '039')
           = ${REQUIRED_MIGRATIONS.find((m) => m.version === '039')?.checksum ?? null}::text as ledger_pinned`;
-      assert.deepEqual({ ...state }, { notes: 0, withdrawals: 0, registrations: 0, cn_audits: 0, audits: 0, keys: 0, latest: '039', ledger_pinned: true },
+      assert.deepEqual({ ...state }, { notes: 0, withdrawals: 0, registrations: 0, cn_audits: 0, audits: 0, keys: 0, latest: '040', ledger_pinned: true },
         'no credit-note evidence anywhere (038\'s and 039\'s downs can run), 039 as the preflight pins it, nothing of this suite left');
     });
   } finally {
@@ -319,7 +319,7 @@ await setupStep(async () => {
     await handle.dispose();
   }
   const [{ latest }] = await owner`select max(version) as latest from public.schema_migrations`;
-  assert.equal(latest, '039', 'migrations through 039 are applied');
+  assert.equal(latest, '040', 'migrations through 040 are applied');
   await owner.unsafe(DROP_RUNTIME_LOGIN);
   await owner.unsafe(`create role ${RUNTIME_LOGIN} login nosuperuser nocreatedb nocreaterole noreplication nobypassrls inherit`);
   await owner.unsafe(`grant tmpos_app to ${RUNTIME_LOGIN}`);

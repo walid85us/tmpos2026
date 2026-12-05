@@ -117,6 +117,7 @@
 // newest row and its fake next row is '038'; the entry refuses to start without the owner-installed payment proof key (M7TE-12b's unit twin).
 // M7B-CREDITNOTES-P1 UPDATE (credit notes, migration 038): the ledger is 001-038, so M7TE-10 judges 038 as the newest row and its fake next row is '039'.
 // M7B-CREDITACTIVITY UPDATE (store credit activity, migration 039): the ledger is 001-039, so M7TE-10 judges 039 as the newest row and its fake next row is '040'.
+// M6 PUBLIC FUNCTION SEARCH PATH UPDATE (migration 040): the ledger is 001-040, so M7TE-10 judges 040 as the newest row and its fake next row is '041'.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -1267,32 +1268,32 @@ test('M7TE-09: any setting that would log a bound parameter refuses startup data
   await withEntry({}, async (ctx) => assert.equal(ctx.result.outcome, 'listening', 'reset: it starts'));
 });
 
-test('M7TE-10: a migration ledger that is not exactly 001-039 refuses startup migration_state_invalid', async () => {
+test('M7TE-10: a migration ledger that is not exactly 001-040 refuses startup migration_state_invalid', async () => {
   // M7A-CUSTOMERS-P4: the newest required migration was 022 (the detail read); M7A-CUSTOMERS-P6 made it 023 (the contact
   // records), M7A-CUSTOMERS-P7 024 (customer edits), M7A-CUSTOMERS-P8 025 (the name search), M5-INVOICES-AUTH-P1 026 (the Invoices level)
   // and M7B-INVOICES-P1 027 (store discovery) and 028 (invoice drafts), M7B-INVOICES-P2 029 (the draft edit) and
   // M7B-INVOICES-P2-R1 030 (the Invoices authority guard) and M7B-INVOICES-P1-R3 031 (the guarded draft save) and
   // M7B-INVOICES-P1-R4 032 (the Customers authority of the guarded draft save), M7B-INVOICES-DISCARD-P1 033 (the draft
   // discard), M7B-INVOICES-ISSUE-P1 034 (invoice issuing), M7B-INVOICES-VOID-P1 035 (invoice void) and M7B-PAYMENTS-P1 036 (payment
-  // recording), M7B-PAYMENTS-P2 037 (payment registration) and M7B-CREDITNOTES-P1 038 (credit notes) and M7B-CREDITACTIVITY 039 (store credit activity), so the fake "next migration" row is '040' — the restore below never removes the real 039 row it re-inserts.
+  // recording), M7B-PAYMENTS-P2 037 (payment registration) and M7B-CREDITNOTES-P1 038 (credit notes) and M7B-CREDITACTIVITY 039 (store credit activity) and migration 040 (the public functions' search_path), so the fake "next migration" row is '041' — the restore below never removes the real 040 row it re-inserts.
   const [row] = await owner`select version, checksum, dirty, started_at::text as started_at, finished_at::text as finished_at
-    from public.schema_migrations where version = '039'`;
-  assert.ok(row !== undefined, '039 is recorded');
+    from public.schema_migrations where version = '040'`;
+  assert.ok(row !== undefined, '040 is recorded');
   const restore = () => owner.begin(async (sql) => {
-    await sql`delete from public.schema_migrations where version in ('039', '040')`;
+    await sql`delete from public.schema_migrations where version in ('040', '041')`;
     await sql`insert into public.schema_migrations (version, checksum, dirty, started_at, finished_at)
       values (${row.version}, ${row.checksum}, ${row.dirty}, ${row.started_at}::text::timestamptz, ${row.finished_at}::text::timestamptz)`;
   });
   try {
-    await owner`delete from public.schema_migrations where version = '039'`;
-    await withEntry({}, async (ctx) => assertRefused(ctx, 'migration_state_invalid', ['migration_missing'], 'a database at 038'));
+    await owner`delete from public.schema_migrations where version = '040'`;
+    await withEntry({}, async (ctx) => assertRefused(ctx, 'migration_state_invalid', ['migration_missing'], 'a database at 039'));
     await restore();
-    await owner`update public.schema_migrations set checksum = ${createHash('sha256').update('not 039').digest('hex')} where version = '039'`;
-    await withEntry({}, async (ctx) => assertRefused(ctx, 'migration_state_invalid', ['migration_checksum_mismatch'], '039 with another checksum'));
+    await owner`update public.schema_migrations set checksum = ${createHash('sha256').update('not 040').digest('hex')} where version = '040'`;
+    await withEntry({}, async (ctx) => assertRefused(ctx, 'migration_state_invalid', ['migration_checksum_mismatch'], '040 with another checksum'));
     await restore();
     await owner`insert into public.schema_migrations (version, checksum, dirty, started_at, finished_at)
-      values ('040', ${createHash('sha256').update('040').digest('hex')}, false, now(), now())`;
-    await withEntry({}, async (ctx) => assertRefused(ctx, 'migration_state_invalid', ['migration_unknown'], 'an unknown 040'));
+      values ('041', ${createHash('sha256').update('041').digest('hex')}, false, now(), now())`;
+    await withEntry({}, async (ctx) => assertRefused(ctx, 'migration_state_invalid', ['migration_unknown'], 'an unknown 041'));
     await restore();
     // Not only the newest row is judged: an intermediate migration left dirty refuses as well.
     await owner`update public.schema_migrations set dirty = true where version = '010'`;
@@ -1302,7 +1303,7 @@ test('M7TE-10: a migration ledger that is not exactly 001-039 refuses startup mi
     await restore();
   }
   const [back] = await owner`select version, checksum, dirty, started_at::text as started_at, finished_at::text as finished_at
-    from public.schema_migrations where version = '039'`;
+    from public.schema_migrations where version = '040'`;
   assert.deepEqual({ ...back }, { ...row }, 'the ledger row is restored exactly');
 });
 

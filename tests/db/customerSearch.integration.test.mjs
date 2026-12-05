@@ -397,9 +397,9 @@ const applyReport = await trustedApply();
 test('M7CS-01: 025 applied by the trusted executor over a populated 001-024, its checksum its up bytes; its postcondition holds and refuses the widenings it names; a second apply is refused', async () => {
   assert.equal(applyThrough024.outcome, 'complete', JSON.stringify(applyThrough024).slice(0, 400));
   assert.equal(applyReport.outcome, 'complete', JSON.stringify(applyReport).slice(0, 400));
-  assert.deepEqual(applyReport.applied, ['025', '026', '027', '028', '029', '030', '031', '032', '033', '034', '035', '036', '037', '038', '039'], `025 applied over the populated 001-024 chain, and 026, 027, 028, 029, 030, 031, 032, 033 and 034 above it (M5-INVOICES-AUTH-P1, M7B-INVOICES-P1, -P2, -P2-R1, -P1-R3, -P1-R4, M7B-INVOICES-DISCARD-P1, M7B-INVOICES-ISSUE-P1) (rolled back at setup: ${JSON.stringify(rolledBackAtSetup)})`);
+  assert.deepEqual(applyReport.applied, ['025', '026', '027', '028', '029', '030', '031', '032', '033', '034', '035', '036', '037', '038', '039', '040'], `025 applied over the populated 001-024 chain, and 026, 027, 028, 029, 030, 031, 032, 033 and 034 above it (M5-INVOICES-AUTH-P1, M7B-INVOICES-P1, -P2, -P2-R1, -P1-R3, -P1-R4, M7B-INVOICES-DISCARD-P1, M7B-INVOICES-ISSUE-P1) (rolled back at setup: ${JSON.stringify(rolledBackAtSetup)})`);
   const ledger = await owner`select version, dirty, checksum from public.schema_migrations order by version`;
-  assert.deepEqual(ledger.map((r) => [r.version, r.dirty]), Array.from({ length: 39 }, (_, i) => [String(i + 1).padStart(3, '0'), false]));
+  assert.deepEqual(ledger.map((r) => [r.version, r.dirty]), Array.from({ length: 40 }, (_, i) => [String(i + 1).padStart(3, '0'), false]));
   assert.equal(ledger[24].checksum, createHash('sha256').update(readFileSync(`${MIG_DIR}/025_m7a_customer_search.up.sql`)).digest('hex'));
   assert.deepEqual(ledger.map((r) => r.checksum), REQUIRED_MIGRATIONS.map((m) => m.checksum), 'the ledger records the pinned chain');
   assert.equal((await rolledBack(RC, (tx) => tx.unsafe(POSTCONDITION_025).simple())).code, undefined, 'the postcondition holds as applied');
@@ -531,7 +531,7 @@ test('M7CS-03: 025\'s down leaves exactly the 001-024 surface and every row byte
   }
   // Committed: the ledger's own row with it (rollBackAbove), then the trusted executor applies it again.
   const later = await rollBackAbove(owner, MIG_DIR, '024');
-  assert.deepEqual(later.rolledBack, ['039', '038', '037', '036', '035', '034', '033', '032', '031', '030', '029', '028', '027', '026', '025'], 'newest first: 034 above 033 above 032 above 031 above 030 above 029 above 028 above 027 above 026 above 025');
+  assert.deepEqual(later.rolledBack, ['040', '039', '038', '037', '036', '035', '034', '033', '032', '031', '030', '029', '028', '027', '026', '025'], 'newest first: 034 above 033 above 032 above 031 above 030 above 029 above 028 above 027 above 026 above 025');
   try {
     assert.deepEqual(await surface(owner), SURFACE_024, 'committed: the 001-024 surface');
     assert.deepEqual(await rowsOf(UPGRADED), ROWS_024, 'committed: every customer row byte-identical, the edited one included');
@@ -540,7 +540,7 @@ test('M7CS-03: 025\'s down leaves exactly the 001-024 surface and every row byte
   } finally {
     const reapplied = await trustedApply();
     assert.equal(reapplied.outcome, 'complete', JSON.stringify(reapplied).slice(0, 400));
-    assert.deepEqual(reapplied.applied, ['025', '026', '027', '028', '029', '030', '031', '032', '033', '034', '035', '036', '037', '038', '039']);
+    assert.deepEqual(reapplied.applied, ['025', '026', '027', '028', '029', '030', '031', '032', '033', '034', '035', '036', '037', '038', '039', '040']);
   }
   assert.deepEqual(await rowsOf(UPGRADED), ROWS_024, 're-applied: every row byte-identical');
   assert.equal((await rolledBack(RC, (tx) => tx.unsafe(POSTCONDITION_025).simple())).code, undefined, 're-applied: the postcondition holds');

@@ -280,7 +280,7 @@ async function teardown() {
         (select count(*) from public.audit_event where tenant_id = any(${TENANTS}::uuid[]))::int as audits,
         (select max(version) from public.schema_migrations) as latest,
         pg_catalog.current_setting('wal_writer_delay') as wal_writer_delay, pg_catalog.current_setting('autovacuum') as autovacuum`;
-      assert.deepEqual({ ...state }, { registrations: 0, payments: 0, keys: 0, payment_audits: 0, audits: 0, latest: '039', wal_writer_delay: '200ms', autovacuum: 'on' },
+      assert.deepEqual({ ...state }, { registrations: 0, payments: 0, keys: 0, payment_audits: 0, audits: 0, latest: '040', wal_writer_delay: '200ms', autovacuum: 'on' },
         'no registration, payment, proof key or payment audit record anywhere, nothing of this suite left, the WAL writer and autovacuum reset');
     });
   } finally {
@@ -337,7 +337,7 @@ await setupStep(async () => {
     await handle.dispose();
   }
   const [{ latest }] = await owner`select max(version) as latest from public.schema_migrations`;
-  assert.equal(latest, '039', 'migrations through 039 are applied');
+  assert.equal(latest, '040', 'migrations through 040 are applied');
   await owner.unsafe(DROP_RUNTIME_LOGIN);
   await owner.unsafe(`create role ${RUNTIME_LOGIN} login nosuperuser nocreatedb nocreaterole noreplication nobypassrls inherit`);
   await owner.unsafe(`grant tmpos_app to ${RUNTIME_LOGIN}`);

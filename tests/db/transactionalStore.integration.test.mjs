@@ -678,11 +678,37 @@ const insertRecord = (r) => observer`insert into tmpos_internal.idempotency_reco
 test('M6-PG-01: migration 006 applies on 001-005, refuses a destructive rollback, reverses cleanly and re-applies', async () => {
   assert.equal(applyReport.outcome, 'complete', `the trusted apply failed: ${applyReport.code}`);
   const ledger = await observer`select version, dirty from public.schema_migrations order by version`;
-  assert.deepEqual(ledger.map((r) => [r.version, r.dirty]), ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015', '016', '017', '018', '019', '020', '021', '022', '023', '024', '025', '026', '027', '028', '029', '030', '031', '032', '033', '034', '035', '036', '037', '038', '039'].map((v) => [v, false]),
+  assert.deepEqual(ledger.map((r) => [r.version, r.dirty]), ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015', '016', '017', '018', '019', '020', '021', '022', '023', '024', '025', '026', '027', '028', '029', '030', '031', '032', '033', '034', '035', '036', '037', '038', '039', '040'].map((v) => [v, false]),
     '001-006 are recorded clean in the ledger of the disposable database');
   await assertStorePosture('after the trusted apply');
   const [{ roles }] = await observer`select count(*)::int as roles from pg_catalog.pg_roles where rolname in ('tmpos_app', 'tmpos_audit_writer')`;
   assert.equal(roles, 2, 'no role was created or removed');
+  // Migration 040: the four public routines of 001 and 002 pin search_path, and the CHECK's routine still answers as before.
+  const pinned = await observer`select p.proname, p.proconfig from pg_catalog.pg_proc p where p.pronamespace = 'public'::regnamespace
+    and p.proname in ('audit_metadata_is_flat', 'reject_audit_event_mutation', 'set_platform_identity_updated_at', 'set_updated_at_timestamp') order by p.proname`;
+  assert.deepEqual(pinned.map((r) => [r.proname, r.proconfig]), ['audit_metadata_is_flat', 'reject_audit_event_mutation', 'set_platform_identity_updated_at',
+    'set_updated_at_timestamp'].map((n) => [n, ['search_path=pg_catalog, pg_temp']]), '040 pins each routine\'s search_path');
+  // Their behavior is unchanged: each probe runs in an owner transaction that is always rolled back, each expected failure in its own savepoint.
+  const sentinel = {};
+  const outcome = {};
+  const failure = (tx, fn) => tx.savepoint(fn).then(() => null, (e) => ({ code: e?.code ?? null, constraint: e?.constraint_name ?? null }));
+  const auditRow = (tx, metadata) => tx`insert into public.audit_event (request_id, scope_type, action_id, required_permission, decision, reason_code,
+    human_readable_reason, result_status, source_of_truth, evaluated_by, evidence_level, metadata)
+    values ('m6-040-probe', 'none', 'm6.040.probe', 'none', 'not_applicable', 'probe', 'm6 040 probe', 'n_a', 'test', 'test', 'dev_sidecar_log_advisory', ${tx.json(metadata)})
+    returning event_id`;
+  await observer.begin(async (tx) => {
+    const [{ tenant_id }] = await tx`insert into public.tenant (display_name, updated_at) values ('m6 040 probe', timestamptz '2001-01-01 00:00:00+00') returning tenant_id`;
+    [{ refreshed: outcome.refreshed }] = await tx`update public.tenant set display_name = 'm6 040 probe 2' where tenant_id = ${tenant_id}
+      returning updated_at > timestamptz '2001-01-02 00:00:00+00' as refreshed`;
+    [{ event_id: outcome.eventId }] = await auditRow(tx, { k: 1 });
+    outcome.nested = await failure(tx, (sp) => auditRow(sp, { k: { n: 1 } }));
+    outcome.update = await failure(tx, (sp) => sp`update public.audit_event set reason_code = 'changed' where event_id = ${outcome.eventId}`);
+    outcome.delete = await failure(tx, (sp) => sp`delete from public.audit_event where event_id = ${outcome.eventId}`);
+    throw sentinel;
+  }).catch((e) => { if (e !== sentinel) throw e; });
+  assert.equal(outcome.refreshed, true, 'the updated_at trigger still refreshes updated_at on update');
+  assert.deepEqual(outcome.nested, { code: '23514', constraint: 'audit_event_metadata_flat_chk' }, 'the flat-metadata CHECK still refuses nested metadata (flat metadata was accepted)');
+  assert.deepEqual([outcome.update?.code, outcome.delete?.code], ['23001', '23001'], 'audit_event stays append-only: UPDATE and DELETE are restrict_violation');
 
   // The rollback refuses while it would destroy an undelivered event or a retained record — and drops nothing.
   const downInTransaction = () => observer.begin((tx) => tx.unsafe(DOWN_006).simple());
