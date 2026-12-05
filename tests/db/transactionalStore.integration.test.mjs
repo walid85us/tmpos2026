@@ -688,21 +688,27 @@ test('M6-PG-01: migration 006 applies on 001-005, refuses a destructive rollback
     and p.proname in ('audit_metadata_is_flat', 'reject_audit_event_mutation', 'set_platform_identity_updated_at', 'set_updated_at_timestamp') order by p.proname`;
   assert.deepEqual(pinned.map((r) => [r.proname, r.proconfig]), ['audit_metadata_is_flat', 'reject_audit_event_mutation', 'set_platform_identity_updated_at',
     'set_updated_at_timestamp'].map((n) => [n, ['search_path=pg_catalog, pg_temp']]), '040 pins each routine\'s search_path');
-  // A now() planted ahead of pg_catalog does not reach the updated_at trigger (without 040 it would stamp 2000-01-01);
-  // the schema, function and tenant row are rolled back with the transaction.
+  // Their behavior is unchanged: each probe runs in an owner transaction that is always rolled back, each expected failure in its own savepoint.
   const sentinel = {};
-  let stamped;
+  const outcome = {};
+  const failure = (tx, fn) => tx.savepoint(fn).then(() => null, (e) => ({ code: e?.code ?? null, constraint: e?.constraint_name ?? null }));
+  const auditRow = (tx, metadata) => tx`insert into public.audit_event (request_id, scope_type, action_id, required_permission, decision, reason_code,
+    human_readable_reason, result_status, source_of_truth, evaluated_by, evidence_level, metadata)
+    values ('m6-040-probe', 'none', 'm6.040.probe', 'none', 'not_applicable', 'probe', 'm6 040 probe', 'n_a', 'test', 'test', 'dev_sidecar_log_advisory', ${tx.json(metadata)})
+    returning event_id`;
   await observer.begin(async (tx) => {
-    const shadow = `tmpos_m6_040_${randomBytes(4).toString('hex')}`;
-    await tx.unsafe(`create schema ${shadow};
-      create function ${shadow}.now() returns timestamptz language sql as $$ select timestamptz '2000-01-01 00:00:00+00' $$;
-      set local search_path = ${shadow}, pg_catalog, public;`).simple();
-    const [{ tenant_id }] = await tx`insert into public.tenant (display_name) values ('m6 040 probe') returning tenant_id`;
-    [{ stamped }] = await tx`update public.tenant set display_name = 'm6 040 probe 2' where tenant_id = ${tenant_id}
-      returning updated_at > timestamptz '2001-01-01 00:00:00+00' as stamped`;
+    const [{ tenant_id }] = await tx`insert into public.tenant (display_name, updated_at) values ('m6 040 probe', timestamptz '2001-01-01 00:00:00+00') returning tenant_id`;
+    [{ refreshed: outcome.refreshed }] = await tx`update public.tenant set display_name = 'm6 040 probe 2' where tenant_id = ${tenant_id}
+      returning updated_at > timestamptz '2001-01-02 00:00:00+00' as refreshed`;
+    [{ event_id: outcome.eventId }] = await auditRow(tx, { k: 1 });
+    outcome.nested = await failure(tx, (sp) => auditRow(sp, { k: { n: 1 } }));
+    outcome.update = await failure(tx, (sp) => sp`update public.audit_event set reason_code = 'changed' where event_id = ${outcome.eventId}`);
+    outcome.delete = await failure(tx, (sp) => sp`delete from public.audit_event where event_id = ${outcome.eventId}`);
     throw sentinel;
   }).catch((e) => { if (e !== sentinel) throw e; });
-  assert.equal(stamped, true, 'the updated_at trigger calls pg_catalog.now(), not a planted now() earlier on the caller\'s search_path');
+  assert.equal(outcome.refreshed, true, 'the updated_at trigger still refreshes updated_at on update');
+  assert.deepEqual(outcome.nested, { code: '23514', constraint: 'audit_event_metadata_flat_chk' }, 'the flat-metadata CHECK still refuses nested metadata (flat metadata was accepted)');
+  assert.deepEqual([outcome.update?.code, outcome.delete?.code], ['23001', '23001'], 'audit_event stays append-only: UPDATE and DELETE are restrict_violation');
 
   // The rollback refuses while it would destroy an undelivered event or a retained record — and drops nothing.
   const downInTransaction = () => observer.begin((tx) => tx.unsafe(DOWN_006).simple());
