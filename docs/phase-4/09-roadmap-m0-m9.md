@@ -533,6 +533,48 @@ It returns each row's tenant id, and the adapter refuses (503) any row not namin
 ### M8 — Observability, security hardening, backup, recovery, operational readiness
 Monitoring/alerting/SLOs; **security hardening** — webhook signature verification, web/transport hardening (CSP, security headers, HSTS, clickjacking/XSS), secret rotation/key management, the provider egress boundary, and **payment-connector monitoring + global incident-disablement + credential-rotation operations + PCI/security evidence** — plus backup & restore, incident response (elevated for a payment/PII platform), **operational privacy/DSAR workflow + monitoring + incident integration (G-PRIVACY)**, and performance & accessibility passes. M8 also runs the **G-HIST bounded read-only investigation**: attempt to retrieve existing authorized historical evidence (Cloud Audit Logs / version history) **without enabling new retroactive collection**; classify it if present. **Note:** the *unconditional* remediations (open SSRF `label-proxy`, unauthenticated Shipping API, unauthenticated identity write, in-memory secrets) are pulled **earlier into M3** and are not deferred here; and any M8 gate a specific domain needs sooner (e.g. secret encryption/rotation for shipping in M7e) **attaches to the earliest milestone that needs it** rather than waiting for M8.
 
+**Progress — stage SUPABASE-ADVISOR-P1 (2026-12-05; dependency remediation `94e41ee` and migration 040 integrated on `main` at `87e7a8c`; hosted DEV hardening C1–C3 applied by hand; recorded 2026-12-05; the Advisor refresh, B1 and leaked-password protection remain open):** the Supabase Advisor's security and performance findings for the hosted DEV project were triaged. They led to two source changes on `main` and three owner-approved change sets applied by hand to hosted DEV, outside the migration ledger. This entry is the primary record. The G-APPSEC row of [08](./08-production-gate-and-risk-register.md) carries the dependency reading.
+- **Source-integration closeout (2026-12-05).** `main` was fast-forwarded twice, with no merge.
+  - **Dependency remediation**, from `fe1bafa02fe2666c5e97094821f6bce07cc78c7d` to `94e41eefcf22d7dd06791edc6220bfa609c9e20a`. The `ws` 8 override and the lockfile were refreshed (`package.json` and `package-lock.json` only). See the dependency bullet below.
+  - **Migration 040**, from `94e41ee` to `87e7a8c652a7c4041238d4ee7bb8fbd960ef5b0e`. `040_m6_public_function_search_path` sets `search_path = pg_catalog, pg_temp` on four existing public-schema routines from migrations 001 and 002: `set_platform_identity_updated_at()`, `set_updated_at_timestamp()`, `audit_metadata_is_flat(jsonb)` and `reject_audit_event_mutation()`. Apart from a transaction-local `set local search_path`, it contains nothing else, and its down file reverses it. This is the setting the later migrations' routines already pin ([05](./05-canonical-data-ownership-and-api-db-contracts.md)). The current startup preflight's required-migration list now ends at 040 and requires its checksum (`server/persistence/postgresStartupPreflight.ts`). The migration-files contract test pins the up and down checksums. Migrations 001–039 are unchanged.
+- **Evidence (recorded once here).** Exact-commit CI on `87e7a8c` passed in two runs, each on attempt 1 with `quality` and `appsec` passing:
+  - candidate run [47569721232](https://github.com/walid85us/tmpos2026/actions/runs/47569721232) (`workflow_dispatch` on the candidate branch);
+  - `main` push run [47576523410](https://github.com/walid85us/tmpos2026/actions/runs/47576523410).
+
+  In the `main` run:
+  - the deterministic tests ran 185 of 185 suites;
+  - the shop browser suite passed 133 of 133;
+  - the migration executor passed 13 of 13 against disposable PostgreSQL;
+  - the production entry's startup preflight passed 36 of 36 against disposable PostgreSQL;
+  - the dependency audit step passed.
+
+  The `main` push run on `94e41ee`, [47556086428](https://github.com/walid85us/tmpos2026/actions/runs/47556086428), failed in attempt 1 on one browser test, SIS-14 (2 fresh checks where 3 were expected). It passed in attempt 2 after one failed-job rerun. SIS-14's cause stays UNCONFIRMED. Its later passes on `87e7a8c` are not a diagnosis.
+- **Hosted DEV (2026-12-05).** With the owner's approval, three change sets were applied by hand to the hosted DEV database (PostgreSQL 17):
+  - **C1** set the same fixed `search_path` on the same four routines. This has 040's effect, but the ledger does not record 040.
+  - **C2** restricted EXECUTE on the platform's automatic-RLS helper, `public.rls_auto_enable()`, to its owner. `anon`, `authenticated` and `service_role` lost EXECUTE. The event trigger that calls the helper stays enabled for CREATE TABLE, CREATE TABLE AS and SELECT INTO. The post-change probe ran as the owner. The trigger path for a role without EXECUTE was proven only on a local mirror.
+  - **C3** removed the 16 extra privilege entries that `anon` and `authenticated` held on `public.platform_identity` and `public.schema_migrations` (TRUNCATE, REFERENCES, TRIGGER and MAINTAIN). Neither role now holds any privilege on either table, and the other roles' privileges are unchanged.
+
+  The results:
+  - The migration ledger is still exactly 001–004, not dirty, with its original checksums.
+  - Catalog checks after the changes support the clearance of six Advisor warnings. A read-only re-evaluation of the Advisor's conditions returns 0 rows for a mutable `search_path` and 0 rows for a SECURITY DEFINER routine executable by `anon` or `authenticated`; the six are the four routines under C1 and the helper for two roles under C2. The nine "RLS enabled, no policy" rows are unchanged by design. C3 removes grants the Advisor does not lint. The Advisor dashboard has not been refreshed, so it does not yet show those clearances (PENDING).
+  - Residual: turning automatic RLS off and on in the dashboard may recreate the helper with PUBLIC EXECUTE, after which C2's checks must be rerun.
+  - Residual: the default privileges in `public` still give `anon` and `authenticated` TRUNCATE, REFERENCES, TRIGGER and MAINTAIN on new tables. Migration 005, in source, revokes them, but hosted DEV is at 004.
+
+  No migration file was applied to a hosted database and no application was deployed; C1–C3 above are the only hosted changes.
+- **Outstanding decisions.**
+  - **B1** (RLS on the ledger) is pre-existing and stays open. The hosted ledger already has RLS enabled and no policy, so a future runtime login without BYPASSRLS would read none of the ledger rows (in a local-mirror dry run, a runtime-style login read 0 of 4) and the startup preflight would refuse to start. It needs a decision before any runtime is pointed at hosted DEV. Hosted DEV has no runtime login yet.
+  - The nine "RLS enabled, no policy" suggestions are retained; no policy was added.
+  - The unused-index suggestions and the slow-query observations led to no index or query change.
+  - Leaked-password protection stays an open decision for the DEV Auth pilot ([01](./01-current-state-inventory-and-gap-matrix.md)); it needs the Pro plan or above.
+- **Dependency remediation (`94e41ee`).** On `main` run 47576523410 the audit step passed with 0 Critical and 0 High in production dependencies (critical 0, high 0, moderate 15, low 2; 17 in total). The full tree has 11 High (critical 0, high 11, moderate 33, low 2; 46 in total). All 11 Highs are development-only: basic-ftp, brace-expansion, compression, firebase-tools, get-uri, js-yaml, pac-proxy-agent, proxy-agent, tar, undici and a nested `ws` 7.x. The refreshed `@firebase/database` websocket packages are UNVERIFIED: no app code imports them and no test runs them. A passing CI audit step does not mean G-APPSEC passes. Under its existing rule (no unremediated High), G-APPSEC stays PARTIAL and production-blocking ([08](./08-production-gate-and-risk-register.md), G-APPSEC reading of 2026-12-05).
+- **Verification boundary.** This covers source integration and the three hand-applied hosted DEV change sets only. None of the following took place: a hosted migration, a deployment, an Auth setting change or any revert on hosted DEV. The C1–C3 revert scripts were rehearsed on a local mirror only. No gate changes status: of the 37 gates, 29 are OPEN, 7 PARTIAL and 1 PASS at repository level. Nothing is deployed.
+- **Next (2026-12-05).**
+  - Refresh the Advisor dashboard and record what it shows.
+  - Decide B1 before any runtime login or runtime is pointed at hosted DEV.
+  - Decide leaked-password protection with the DEV Auth pilot.
+  - Applying 040, or any migration after 004, to hosted DEV needs its own authorization.
+  - G-APPSEC still needs the 11 development-only Highs remediated or waived.
+
 ### M9 — Integrated UAT, migration rehearsal, production-readiness review, go-live package
 End-to-end UAT, a full **migration rehearsal**, a production-readiness review against the [08 gate register](./08-production-gate-and-risk-register.md), and the go-live decision package. M9 also captures **payment provider certification / commercial readiness, PCI classification confirmation, and store-owner acceptance** (G-PCI), **DSAR production evidence + policy/legal-owner sign-off** (G-PRIVACY), and the **G-HIST disposition**: if the M8 investigation found no evidence able to reconstruct the historical exposure window, M9 records an explicit **owner risk acknowledgement** (exposure window existed; current state showed no privileged mismatch; Firestore `auditEvents` empty; historical non-exploitation unprovable; fail-closed rules active; compensating controls + future monitoring established). Go-live authorization is requested **after** M9, separately.
 
