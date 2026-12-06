@@ -13,7 +13,7 @@ import { TENANT_SHIPPING_ROUTES, servesExactlyTenantRoutes, startTenantEntry, va
 import { createApp, createReadinessState } from '../runtime/app.js';
 import { composeProductionSessions } from '../composition/productionSessions.js';
 import { tenantRouteDeclarations } from '../composition/tenantTransactions.js';
-import { APPROVED_ROLE_GRANTS, REQUIRED_MIGRATIONS, RUNTIME_PRIVILEGE_ROLES } from '../persistence/postgresStartupPreflight.js';
+import { APPROVED_ROLE_GRANTS, LEDGER_READ_POLICY, REQUIRED_MIGRATIONS, RUNTIME_PRIVILEGE_ROLES } from '../persistence/postgresStartupPreflight.js';
 import type { PgTransactionScope, SupervisedPgClient, TransactionBounds } from '../persistence/supervisedPgClient.js';
 import { createMemoryIdempotencyStore } from '../runtime/idempotencyStore.testkit.js';
 import { INVOICE_DRAFT_EVENTS } from '../runtime/invoiceDrafts.js';
@@ -351,7 +351,7 @@ type Row = Readonly<Record<string, unknown>>;
 /** The fake database's clock: years from any real instance clock (doc 18 §9.3.2: the database clock, not the instance's). */
 const DB_CLOCK = '2001-02-03T04:05:06.789012Z';
 type Kind =
-  | 'connect' | 'login' | 'memberships' | 'reached' | 'owned' | 'exposure' | 'grants' | 'database' | 'ledgerAccess' | 'ledgerRows'
+  | 'connect' | 'login' | 'memberships' | 'reached' | 'owned' | 'exposure' | 'grants' | 'database' | 'ledgerAccess' | 'ledgerSecurity' | 'ledgerRows'
   | 'logging' | 'issuerKey' | 'rateLimitProbe' | 'rateLimitConsume' | 'sessionGet' | 'sessionMint' | 'tenantAdmissionProbe' | 'customerProbe'
   | 'customerDetailProbe' | 'customerProfileProbe' | 'customerSearchProbe' | 'storeDirectoryProbe' | 'invoiceDraftPageProbe' | 'invoiceDraftGetProbe'
   | 'issuingSettingsProbe' | 'issuePreviewProbe' | 'issuedPageProbe' | 'issuedGetProbe' | 'paymentsProbe' | 'storeProbe' | 'paymentProofKey' | 'clock';
@@ -366,6 +366,7 @@ function classify(text: string): Kind {
   if (text.includes('is_login')) return 'grants';
   if (text.includes('database_create')) return 'database';
   if (text.includes('has_table_privilege')) return 'ledgerAccess';
+  if (text.includes('relforcerowsecurity')) return 'ledgerSecurity';
   if (text.includes('finished_at')) return 'ledgerRows';
   if (text.includes('log_parameter_max_length_on_error')) return 'logging';
   if (text.includes('m7a_issuer_key_check')) return 'issuerKey';
@@ -414,6 +415,10 @@ const GOLDEN: Readonly<Record<Kind, readonly Row[]>> = Object.freeze({
   exposure: [{ public_exposure: 0 }],
   grants: [
     { is_login: true, role: 'runtime_login', kind: 'a', type: 'table', identity: 'public.schema_migrations', privileges: 'SELECT' },
+    (() => {
+      const [kind, type, identity, privileges] = LEDGER_READ_POLICY.split('|');
+      return { is_login: true, role: 'runtime_login', kind, type, identity, privileges };
+    })(),
     ...APPROVED_ROLE_GRANTS.map((line) => {
       const [role, kind, type, identity, privileges] = line.split('|');
       return { is_login: false, role, kind, type, identity, privileges: privileges === '' ? null : privileges };
@@ -421,6 +426,8 @@ const GOLDEN: Readonly<Record<Kind, readonly Row[]>> = Object.freeze({
   ],
   database: [{ database_create: false, database_temporary: false, schema_create: 0 }],
   ledgerAccess: [{ present: true, readable: true }],
+  // B1: row security on and not forced, and its one policy the approved runtime read.
+  ledgerSecurity: [{ row_security: true, forced: false, policies: 1, approved: 1 }],
   ledgerRows: REQUIRED_MIGRATIONS.map((m) => ({ version: m.version, checksum: m.checksum, dirty: false, finished: true })),
   logging: [SAFE_LOGGING],
   issuerKey: [{ outcome: 'match' }],
@@ -686,7 +693,7 @@ test('M7TU-15 the golden path listens on exactly the tenant inventory, in the st
     assert.deepEqual(canonical(result.routes), canonical(TENANT_SHIPPING_ROUTES));
     assert.equal(binds, 1, 'binds exactly once');
     const steps = fake.kinds.filter((k, i, all) => i === 0 || all[i - 1] !== k);
-    assert.deepEqual(steps, ['connect', 'login', 'memberships', 'reached', 'owned', 'grants', 'database', 'exposure', 'ledgerAccess', 'ledgerRows',
+    assert.deepEqual(steps, ['connect', 'login', 'memberships', 'reached', 'owned', 'grants', 'database', 'exposure', 'ledgerAccess', 'ledgerSecurity', 'ledgerRows',
       'logging', 'issuerKey', 'paymentProofKey', 'rateLimitProbe', 'sessionGet', 'sessionMint', 'tenantAdmissionProbe', 'rateLimitProbe', 'customerProbe',
       'customerDetailProbe', 'customerProfileProbe', 'customerSearchProbe', 'storeDirectoryProbe', 'invoiceDraftPageProbe', 'invoiceDraftGetProbe', 'issuingSettingsProbe',
       'issuePreviewProbe', 'issuedPageProbe', 'issuedGetProbe', 'paymentsProbe', 'storeProbe', 'clock'],

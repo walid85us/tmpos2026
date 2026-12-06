@@ -13,7 +13,7 @@ import type { EntryConstruction, EntryResult, ServedRoute } from './entryStartup
 import { createApp, createReadinessState } from '../runtime/app.js';
 import { composeProductionSessions } from '../composition/productionSessions.js';
 import { productionRouteDeclarations } from '../composition/productionTransactions.js';
-import { APPROVED_ROLE_GRANTS, REQUIRED_MIGRATIONS, RUNTIME_PRIVILEGE_ROLES } from '../persistence/postgresStartupPreflight.js';
+import { APPROVED_ROLE_GRANTS, LEDGER_READ_POLICY, REQUIRED_MIGRATIONS, RUNTIME_PRIVILEGE_ROLES } from '../persistence/postgresStartupPreflight.js';
 import type { PgTransactionScope, SupervisedPgClient, TransactionBounds } from '../persistence/supervisedPgClient.js';
 import { createMemorySessionStore } from '../runtime/memorySessionStore.testkit.js';
 import { createMemoryTransactionalState, testTransactions } from '../runtime/transactionalOutbox.testkit.js';
@@ -626,7 +626,7 @@ test('forceTimeoutMs: a client whose end() never resolves still forces shutdown_
 type Row = Readonly<Record<string, unknown>>;
 type QueryKind =
   | 'connect' | 'login' | 'memberships' | 'reached' | 'owned' | 'exposure' | 'grants' | 'database'
-  | 'ledgerAccess' | 'ledgerRows' | 'rateLimitProbe' | 'storeProbe' | 'sessionGet' | 'platformAdmissionProbe';
+  | 'ledgerAccess' | 'ledgerSecurity' | 'ledgerRows' | 'rateLimitProbe' | 'storeProbe' | 'sessionGet' | 'platformAdmissionProbe';
 
 function classify(text: string): QueryKind {
   if (text.includes('as connected')) return 'connect';
@@ -638,6 +638,7 @@ function classify(text: string): QueryKind {
   if (text.includes('is_login')) return 'grants';
   if (text.includes('database_create')) return 'database';
   if (text.includes('has_table_privilege')) return 'ledgerAccess';
+  if (text.includes('relforcerowsecurity')) return 'ledgerSecurity';
   if (text.includes('finished_at')) return 'ledgerRows';
   if (text.includes('m6_rate_limit_probe')) return 'rateLimitProbe';
   if (text.includes('m6_store_probe')) return 'storeProbe';
@@ -660,6 +661,10 @@ const GOLDEN_REACHED_ROWS: readonly Row[] = Object.freeze([
 ]);
 const GOLDEN_GRANT_ROWS: readonly Row[] = Object.freeze([
   Object.freeze({ is_login: true, role: 'runtime_login', kind: 'a', type: 'table', identity: 'public.schema_migrations', privileges: 'SELECT' }),
+  (() => {
+    const [kind, type, identity, privileges] = LEDGER_READ_POLICY.split('|');
+    return Object.freeze({ is_login: true, role: 'runtime_login', kind, type, identity, privileges });
+  })(),
   ...APPROVED_ROLE_GRANTS.map((line) => {
     const [role, kind, type, identity, privileges] = line.split('|');
     return Object.freeze({ is_login: false, role, kind, type, identity, privileges: privileges === '' ? null : privileges });
@@ -675,6 +680,8 @@ const GOLDEN: Readonly<Record<QueryKind, readonly Row[]>> = Object.freeze({
   grants: GOLDEN_GRANT_ROWS,
   database: Object.freeze([Object.freeze({ database_create: false, database_temporary: false, schema_create: 0 })]),
   ledgerAccess: Object.freeze([Object.freeze({ present: true, readable: true })]),
+  // B1: row security on and not forced, and its one policy the approved runtime read.
+  ledgerSecurity: Object.freeze([Object.freeze({ row_security: true, forced: false, policies: 1, approved: 1 })]),
   ledgerRows: Object.freeze(REQUIRED_MIGRATIONS.map((m) => Object.freeze({ version: m.version, checksum: m.checksum, dirty: false, finished: true }))),
   rateLimitProbe: Object.freeze([Object.freeze({ outcome: 'ready' })]),
   storeProbe: Object.freeze([Object.freeze({ ok: true })]),
