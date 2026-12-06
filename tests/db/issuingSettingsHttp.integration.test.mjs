@@ -345,7 +345,7 @@ await setupStep(async () => {
   await owner.unsafe(`create role ${RUNTIME_LOGIN} login nosuperuser nocreatedb nocreaterole noreplication nobypassrls inherit`);
   await owner.unsafe(`grant tmpos_app to ${RUNTIME_LOGIN}`);
   await owner.unsafe(`grant tmpos_audit_writer to ${RUNTIME_LOGIN}`);
-  await owner.unsafe(`grant select on public.schema_migrations to ${RUNTIME_LOGIN}`);
+  await owner.unsafe(`grant select on public.schema_migrations to ${RUNTIME_LOGIN}; create policy tmpos_runtime_ledger_read on public.schema_migrations for select to ${RUNTIME_LOGIN} using (true)`);
   const rows = await owner`select singleton, fingerprint, registered_at::text as registered_at from tmpos_rate_limit.key_fingerprint where singleton`;
   rateLimitFingerprintBefore = rows.length === 0 ? null : { singleton: rows[0].singleton, fingerprint: Buffer.from(rows[0].fingerprint), registered_at: rows[0].registered_at };
   await owner.begin(async (sql) => {

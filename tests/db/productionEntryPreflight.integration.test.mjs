@@ -20,7 +20,7 @@ import { assertDisposableTestDsn, createPostgresExecutor, runTrustedApply } from
 import { createNodeFsPort } from '../../server/platform-identity/migrationEngine.ts';
 import { runtimeClientOptions } from '../../server/platform-identity/db.ts';
 import { createSupervisedPgClient, MAX_POOLS } from '../../server/persistence/supervisedPgClient.ts';
-import { REQUIRED_MIGRATIONS, createPostgresStartupPreflight } from '../../server/persistence/postgresStartupPreflight.ts';
+import { PREFLIGHT_BOUNDS, REQUIRED_MIGRATIONS, createPostgresStartupPreflight } from '../../server/persistence/postgresStartupPreflight.ts';
 import { probeRateLimitKey, rateLimitKeyFingerprint } from '../../server/persistence/postgresRateLimiter.ts';
 import { startProductionEntry } from '../../server/entry/productionEntry.ts';
 
@@ -166,16 +166,27 @@ async function createLogin(label, opts = {}) {
     attrs = 'nosuperuser nocreatedb nocreaterole noreplication nobypassrls inherit',
     memberships = ['tmpos_app', 'tmpos_audit_writer'],
     ledgerGrant = true,
+    ledgerPolicy = false,
   } = opts;
   const name = `tmpos_m6pf_${label}_${SUFFIX}`;
   await owner.unsafe(`create role ${name} login ${attrs}`);
   createdRoles.add(name);
   for (const role of memberships) await owner.unsafe(`grant ${role} to ${name}`);
   if (ledgerGrant) await owner.unsafe(`grant select on public.schema_migrations to ${name}`);
+  // B1 (Option B): the ledger read policy has one fixed name, so only one login holds it at a time — RUNTIME_LOGIN.
+  if (ledgerPolicy) await owner.unsafe(`create policy tmpos_runtime_ledger_read on public.schema_migrations for select to ${name} using (true)`);
   return name;
 }
 
-const RUNTIME_LOGIN = await setupStep(() => createLogin('probe'));
+const RUNTIME_LOGIN = await setupStep(() => createLogin('probe', { ledgerPolicy: true }));
+
+/** Run `fn` with the ledger read policy addressed to `login`, and give it back to RUNTIME_LOGIN afterwards. */
+async function withLedgerPolicy(login, fn) {
+  await owner.unsafe(`alter policy tmpos_runtime_ledger_read on public.schema_migrations to ${login}`);
+  try { return await fn(); } finally {
+    await owner.unsafe(`alter policy tmpos_runtime_ledger_read on public.schema_migrations to ${RUNTIME_LOGIN}`);
+  }
+}
 
 function clientAs(login, max = 2) {
   return createSupervisedPgClient(testDriver(TARGET), driverDsn(TARGET_DSN, login), {
@@ -537,6 +548,81 @@ for (const { label, name, code, mutate } of LEDGER_ENTRY_CASES) {
 test('M6PF-23: a login without the ledger SELECT gets migration_ledger_unreadable from the module directly (the login check runs first in the entry)', async () => {
   const login = await createLogin('unreadable', { ledgerGrant: false });
   assert.deepEqual(await ledgerViolations(login), ['migration_ledger_unreadable']);
+});
+
+// ---------------------------------------------------------------------------
+// B1 (Option B): the ledger enforces row security (not forced) and the runtime login reads it through its one policy
+// ---------------------------------------------------------------------------
+
+const LEDGER_POLICY = 'tmpos_runtime_ledger_read';
+const LEDGER_TABLE = 'public.schema_migrations';
+
+/** Apply `change` to the ledger's row security or policies, run `fn`, and always restore the approved access. */
+async function withLedgerAccess(change, fn) {
+  try {
+    await owner.unsafe(change);
+    return await fn();
+  } finally {
+    await owner.unsafe(`drop policy if exists tmpos_m6pf_b1_extra on ${LEDGER_TABLE}; drop policy if exists ${LEDGER_POLICY} on ${LEDGER_TABLE}; `
+      + `alter table ${LEDGER_TABLE} enable row level security; alter table ${LEDGER_TABLE} no force row level security; `
+      + `create policy ${LEDGER_POLICY} on ${LEDGER_TABLE} for select to ${RUNTIME_LOGIN} using (true)`);
+  }
+}
+
+test('M6PF-B1-01: as the runtime login the ledger question answers [] at 001–040, every required row is visible, and the login can only read', async () => {
+  const [rel] = await owner`select relrowsecurity, relforcerowsecurity from pg_catalog.pg_class where oid = 'public.schema_migrations'::regclass`;
+  assert.deepEqual({ ...rel }, { relrowsecurity: true, relforcerowsecurity: false });
+  assert.deepEqual(await runtimeLoginViolations(RUNTIME_LOGIN), []);
+  assert.deepEqual(await ledgerViolations(RUNTIME_LOGIN), []);
+  const client = clientAs(RUNTIME_LOGIN);
+  try {
+    const seen = await client.transaction(signal(), PREFLIGHT_BOUNDS,
+      (sql) => sql`select version, checksum, current_user as reader from public.schema_migrations order by version`);
+    assert.ok(seen.every((r) => r.reader === RUNTIME_LOGIN));
+    assert.deepEqual(seen.map((r) => ({ version: r.version, checksum: r.checksum })),
+      REQUIRED_MIGRATIONS.map((m) => ({ version: m.version, checksum: m.checksum })));
+  } finally {
+    await client.end();
+  }
+  const [{ v }] = await owner`select current_setting('server_version_num')::int as v`;
+  const privileges = ['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', ...(v >= 170000 ? ['MAINTAIN'] : [])];
+  for (const privilege of privileges) {
+    const [{ held }] = await owner`select pg_catalog.has_table_privilege(${RUNTIME_LOGIN}, 'public.schema_migrations', ${privilege}) as held`;
+    assert.equal(held, false, privilege);
+  }
+  const [{ readable }] = await owner`select pg_catalog.has_table_privilege(${RUNTIME_LOGIN}, 'public.schema_migrations', 'SELECT') as readable`;
+  assert.equal(readable, true);
+});
+
+test('M6PF-B1-02: every unapproved ledger policy or row-security state refuses the ledger question with exactly its codes', async () => {
+  const MISSING = 'migration_ledger_policy_missing';
+  const UNEXPECTED = 'migration_ledger_policy_unexpected';
+  const RS = 'migration_ledger_row_security_unapproved';
+  const other = await createLogin('b1other');
+  const cases = [
+    ['the policy removed', `drop policy ${LEDGER_POLICY} on ${LEDGER_TABLE}`, [MISSING]],
+    ['the policy for all commands', `drop policy ${LEDGER_POLICY} on ${LEDGER_TABLE}; create policy ${LEDGER_POLICY} on ${LEDGER_TABLE} for all to ${RUNTIME_LOGIN} using (true)`, [MISSING, UNEXPECTED]],
+    ['the policy also addressed to another role', `alter policy ${LEDGER_POLICY} on ${LEDGER_TABLE} to ${RUNTIME_LOGIN}, ${other}`, [MISSING, UNEXPECTED]],
+    ['the policy narrowed', `alter policy ${LEDGER_POLICY} on ${LEDGER_TABLE} using (version <> '001')`, [MISSING, UNEXPECTED]],
+    ['the policy addressed to the wrong role', `alter policy ${LEDGER_POLICY} on ${LEDGER_TABLE} to ${other}`, [MISSING, UNEXPECTED]],
+    ['an extra restrictive policy', `create policy tmpos_m6pf_b1_extra on ${LEDGER_TABLE} as restrictive for select to ${RUNTIME_LOGIN} using (true)`, [UNEXPECTED]],
+    ['a second permissive policy', `create policy tmpos_m6pf_b1_extra on ${LEDGER_TABLE} for select to ${RUNTIME_LOGIN} using (true)`, [UNEXPECTED]],
+    ['row security disabled', `alter table ${LEDGER_TABLE} disable row level security`, [RS]],
+    ['row security forced', `alter table ${LEDGER_TABLE} force row level security`, [RS]],
+  ];
+  const before = await ledgerSnapshot();
+  for (const [name, change, expected] of cases) {
+    await withLedgerAccess(change, async () => {
+      assert.deepEqual(await ledgerViolations(RUNTIME_LOGIN), expected, name);
+    });
+  }
+  // The approved policy moved to another login answers [] for that login, and RUNTIME_LOGIN gets it back after.
+  await withLedgerPolicy(other, async () => {
+    assert.deepEqual(await ledgerViolations(other), []);
+    assert.deepEqual(await ledgerViolations(RUNTIME_LOGIN), [MISSING, UNEXPECTED]);
+  });
+  assert.deepEqual(await ledgerViolations(RUNTIME_LOGIN), []);
+  assert.deepEqual(await ledgerSnapshot(), before);
 });
 
 // ---------------------------------------------------------------------------

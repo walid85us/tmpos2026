@@ -1446,6 +1446,51 @@ const LEDGER_DDL =
   'version text primary key, checksum text not null, dirty boolean not null default true, ' +
   'started_at timestamptz not null, finished_at timestamptz)';
 
+// The Data API roles hold nothing on the ledger. Supabase's default privileges in `public` give
+// `anon`, `authenticated` and `service_role` privileges on every new table, and the Data API serves
+// `public`. The ledger is the migration runner's own record and no API caller needs it, so the
+// secret-key role loses its access too; its privileges on every other object are untouched. This
+// revoke goes in the same message as LEDGER_DDL, so a new ledger never commits with those grants.
+// Every later write repeats it, so an existing ledger is brought back into this state. None of these
+// roles exists on plain PostgreSQL, so each one is revoked only where it exists. A REVOKE removes only the
+// grants its grantor made, so access that survives it (an inherited role membership, another grantor,
+// a runner that does not own the ledger) raises instead, and the whole message rolls back before any
+// row is written. MAINTAIN exists only from PostgreSQL 17 (hosted), so it is checked only there.
+const LEDGER_ACCESS_DDL =
+  'revoke all on table public.schema_migrations from public; ' +
+  "do $ledger_access$ declare r text; reach boolean; begin foreach r in array array['anon', 'authenticated', 'service_role'] loop " +
+  'if exists (select 1 from pg_catalog.pg_roles where rolname = r) then ' +
+  "execute pg_catalog.format('revoke all on table public.schema_migrations from %I', r); " +
+  'end if; end loop; ' +
+  "foreach r in array array['public', 'anon', 'authenticated', 'service_role'] loop " +
+  "if r = 'public' or exists (select 1 from pg_catalog.pg_roles where rolname = r) then " +
+  "reach := pg_catalog.has_table_privilege(r, 'public.schema_migrations', " +
+  "'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') " +
+  "or pg_catalog.has_any_column_privilege(r, 'public.schema_migrations', 'SELECT, INSERT, UPDATE, REFERENCES'); " +
+  "if not reach and pg_catalog.current_setting('server_version_num')::int >= 170000 then " +
+  "reach := pg_catalog.has_table_privilege(r, 'public.schema_migrations', 'MAINTAIN'); end if; " +
+  "if reach then raise exception 'the migration ledger is still reachable by PUBLIC or a Data API role'; " +
+  'end if; end if; end loop; end $ledger_access$';
+
+// Row security on the ledger is enabled and never forced (B1, Option B). The owner that runs the
+// migrations is not subject to it and still reads and writes every row. The runtime login reads the
+// ledger through the one SELECT policy that G-DBROLE provisioning creates for it (doc 02 §2.1). The
+// ALTER runs only where row security is off, because it takes an ACCESS EXCLUSIVE lock that every
+// later write would otherwise repeat. If row security is forced, or applies to this session anyway (a
+// runner that is not the owner and has no BYPASSRLS), the ledger this session reads is only what a
+// policy shows it. Zero rows would read as "nothing applied", so the message raises and rolls back.
+const LEDGER_ROW_SECURITY_DDL =
+  'do $ledger_rls$ begin ' +
+  "if not (select c.relrowsecurity from pg_catalog.pg_class c where c.oid = 'public.schema_migrations'::pg_catalog.regclass) then " +
+  'alter table public.schema_migrations enable row level security; end if; ' +
+  "if (select c.relforcerowsecurity from pg_catalog.pg_class c where c.oid = 'public.schema_migrations'::pg_catalog.regclass) " +
+  "or pg_catalog.row_security_active('public.schema_migrations'::pg_catalog.regclass) then " +
+  "raise exception 'row-level security on the migration ledger is forced or applies to the migration runner'; " +
+  'end if; end $ledger_rls$';
+
+/** One simple-protocol message, so one transaction: the ledger never exists without its revokes, checks and row security. */
+const LEDGER_SETUP_SQL = `${LEDGER_DDL}; ${LEDGER_ACCESS_DDL}; ${LEDGER_ROW_SECURITY_DDL}`;
+
 /**
  * Build the PostgreSQL executor ports for a validated disposable-test DSN.
  *
@@ -1589,8 +1634,18 @@ export async function createPostgresExecutor(
       const c = requireConn();
       // Read-only: a missing ledger table is an EMPTY history, never a reason to create one
       // before the run holds its lock.
-      const present = await c`select to_regclass('public.schema_migrations') is not null as ok`;
+      const present = await c`select to_regclass('public.schema_migrations') is not null as ok,
+        (select cl.relkind::text from pg_catalog.pg_class cl where cl.oid = pg_catalog.to_regclass('public.schema_migrations')) as kind,
+        coalesce(pg_catalog.row_security_active(pg_catalog.to_regclass('public.schema_migrations')), false) as filtered`;
       if (present[0]?.ok !== true) return [];
+      // A view in the ledger's place could hide rows the same way, and row security never reports it.
+      if (present[0]?.kind !== 'r') {
+        throw new MigrationExecutorError(EXECUTOR_CODES.LEDGER_SHAPE_REJECTED, 'ledger relation is not an ordinary table');
+      }
+      // Rows a policy hides from this session would read as never applied, on the status and empty-plan paths too.
+      if (present[0]?.filtered !== false) {
+        throw new MigrationExecutorError(EXECUTOR_CODES.LEDGER_SHAPE_REJECTED, 'ledger row security applies to the migration runner');
+      }
       const rows = await c`select version, checksum, dirty from public.schema_migrations order by version asc`;
       // FAIL-CLOSED, not coercing. `r.dirty === true` mapped a NULL, a string, or a numeric 0 to
       // `false` — this system's word for "completed cleanly" — so an unrepresentable state read as
@@ -1603,7 +1658,7 @@ export async function createPostgresExecutor(
     insertDirtyAttempt: async (_s, row) => {
       const c = requireConn();
       // Runs AFTER the advisory lock, so the idempotent DDL cannot race another runner.
-      await c.unsafe(LEDGER_DDL);
+      await c.unsafe(LEDGER_SETUP_SQL);
       // Parameterized: version/checksum/timestamp are values, never interpolated text.
       await c`insert into public.schema_migrations (version, checksum, dirty, started_at)
               values (${row.version}, ${row.checksum}, true, ${row.startedAt}::timestamptz)`;
@@ -2417,7 +2472,9 @@ export async function verifyLedgerShape(port: CatalogReadPort): Promise<LedgerSh
   const done = (present: boolean): LedgerShapeResult =>
     ({ present, failed, categories: canonicalLedgerShapeCategories(found) });
   const rel = await port.query(
-    `select c.relkind::text as kind, c.relrowsecurity as rls from pg_catalog.pg_class c
+    `select c.relkind::text as kind, c.relrowsecurity as rls, c.relforcerowsecurity as forced,
+            pg_catalog.row_security_active(c.oid) as active
+       from pg_catalog.pg_class c
        join pg_catalog.pg_namespace n on n.oid = c.relnamespace
       where n.nspname = $1 and c.relname = $2`,
     [LEDGER_RELATION.schema, LEDGER_RELATION.table],
@@ -2446,11 +2503,16 @@ export async function verifyLedgerShape(port: CatalogReadPort): Promise<LedgerSh
     return done(true);
   }
 
-  // RLS ON THE LEDGER READS FAIL-OPEN, which is the direction that matters: a policy that hides
-  // every row makes `readLedger` return zero rows, and zero rows is this system's evidence that a
-  // migration has never been applied. `create table if not exists` cannot see this either.
-  if (rel[0].rls === true) {
-    failed.push('ledger relation has row-level security enabled');
+  // RLS THAT REACHES THIS SESSION READS FAIL-OPEN, which is the direction that matters: a policy
+  // that hides every row makes `readLedger` return zero rows, and zero rows is this system's evidence
+  // that a migration has never been applied. Row security enabled WITHOUT FORCE is the approved
+  // ledger (B1, Option B): the owner that runs migrations is not subject to it, and only the runtime
+  // login reads through a policy. What stays refused is a forced ledger (even with row security off,
+  // since the next setup enables it), and row security that applies to this session (a runner that
+  // is not the owner and has no BYPASSRLS). With row security on, a catalog that does not answer both
+  // explicitly is refused too.
+  if (rel[0].forced === true || (rel[0].rls === true && (rel[0].forced !== false || rel[0].active !== false))) {
+    failed.push('ledger row-level security is forced or applies to the migration runner');
     found.add('ROW_LEVEL_SECURITY');
   }
 
@@ -5131,8 +5193,18 @@ export async function createManagedDevExecutor(
   const ledger: ExecutorLedgerPort = {
     readLedger: async (): Promise<LedgerRow[]> => {
       const c = requireConn();
-      const present = await c`select to_regclass('public.schema_migrations') is not null as ok`;
+      const present = await c`select to_regclass('public.schema_migrations') is not null as ok,
+        (select cl.relkind::text from pg_catalog.pg_class cl where cl.oid = pg_catalog.to_regclass('public.schema_migrations')) as kind,
+        coalesce(pg_catalog.row_security_active(pg_catalog.to_regclass('public.schema_migrations')), false) as filtered`;
       if (present[0]?.ok !== true) return [];
+      // A view in the ledger's place could hide rows the same way, and row security never reports it.
+      if (present[0]?.kind !== 'r') {
+        throw new MigrationExecutorError(EXECUTOR_CODES.LEDGER_SHAPE_REJECTED, 'ledger relation is not an ordinary table');
+      }
+      // Rows a policy hides from this session would read as never applied, on the status and empty-plan paths too.
+      if (present[0]?.filtered !== false) {
+        throw new MigrationExecutorError(EXECUTOR_CODES.LEDGER_SHAPE_REJECTED, 'ledger row security applies to the migration runner');
+      }
       const rows = await c`select version, checksum, dirty from public.schema_migrations order by version asc`;
       // FAIL-CLOSED, not coercing. `r.dirty === true` mapped a NULL, a string, or a numeric 0 to
       // `false` — this system's word for "completed cleanly" — so an unrepresentable state read as
@@ -5144,7 +5216,7 @@ export async function createManagedDevExecutor(
     },
     insertDirtyAttempt: async (_s, row) => {
       const c = requireConn();
-      await c.unsafe(LEDGER_DDL);
+      await c.unsafe(LEDGER_SETUP_SQL);
       await c`insert into public.schema_migrations (version, checksum, dirty, started_at)
               values (${row.version}, ${row.checksum}, true, ${row.startedAt}::timestamptz)`;
     },
@@ -5176,7 +5248,7 @@ export async function createManagedDevExecutor(
       await c.unsafe('begin');
       let submitted = false;
       try {
-        await c.unsafe(LEDGER_DDL);
+        await c.unsafe(LEDGER_SETUP_SQL);
         for (const r of rows) {
           await c`insert into public.schema_migrations (version, checksum, dirty, started_at, finished_at)
                   values (${r.version}, ${r.checksum}, false, ${r.at}::timestamptz, ${r.at}::timestamptz)`;

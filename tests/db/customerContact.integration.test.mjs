@@ -291,7 +291,7 @@ await owner.unsafe(`drop role if exists ${RUNTIME_LOGIN}`);
 await owner.unsafe(`create role ${RUNTIME_LOGIN} login nosuperuser nocreatedb nocreaterole noreplication nobypassrls inherit`);
 await owner.unsafe(`grant tmpos_app to ${RUNTIME_LOGIN}`);
 await owner.unsafe(`grant tmpos_audit_writer to ${RUNTIME_LOGIN}`);
-await owner.unsafe(`grant select on public.schema_migrations to ${RUNTIME_LOGIN}`);
+await owner.unsafe(`grant select on public.schema_migrations to ${RUNTIME_LOGIN}; create policy tmpos_runtime_ledger_read on public.schema_migrations for select to ${RUNTIME_LOGIN} using (true)`);
 runtime = connect(RUNTIME_LOGIN, 3);
 
 keyBeforeSuite = (await owner`select key from tmpos_mint.issuer_key`)[0]?.key ?? null;
@@ -396,6 +396,9 @@ async function asRuntime(tx, fn) {
 const RUNTIME_KERNEL = Object.freeze({ transaction: (_s, _b, work) => runtime.begin(RC, (tx) => work(tx)), end: async () => {} });
 /** The real startup preflight's login and ledger answers, as the runtime login, on `tx`'s state. */
 const preflightOn = async (tx) => (await asRuntime(tx, async (sp) => {
+  // The login's own sessions run with row_security on (the default). A migration applied earlier in `tx` may have set it
+  // off for the transaction, and the ledger's row security (B1) then refuses the login's read instead of filtering it.
+  await sp`set local row_security = on`;
   const preflight = createPostgresStartupPreflight({ client: { transaction: (_s, _b, fn) => fn(sp), end: async () => {} } });
   return { runtimeLogin: await preflight.runtimeLogin(signal()), migrationLedger: await preflight.migrationLedger(signal()) };
 })).value;

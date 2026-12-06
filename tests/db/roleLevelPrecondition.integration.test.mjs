@@ -207,7 +207,7 @@ await setupStep(async () => {
   await owner.unsafe(`create role ${RUNTIME_LOGIN} login nosuperuser nocreatedb nocreaterole noreplication nobypassrls inherit`);
   await owner.unsafe(`grant tmpos_app to ${RUNTIME_LOGIN}`);
   await owner.unsafe(`grant tmpos_audit_writer to ${RUNTIME_LOGIN}`);
-  await owner.unsafe(`grant select on public.schema_migrations to ${RUNTIME_LOGIN}`);
+  await owner.unsafe(`grant select on public.schema_migrations to ${RUNTIME_LOGIN}; create policy tmpos_runtime_ledger_read on public.schema_migrations for select to ${RUNTIME_LOGIN} using (true)`);
 });
 
 const RATE_KEY = randomBytes(32);

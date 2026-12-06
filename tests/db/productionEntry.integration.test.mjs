@@ -253,7 +253,7 @@ await setupStep(async () => {
   await owner.unsafe(`grant tmpos_audit_writer to ${RUNTIME_LOGIN}`);
   // G-DBROLE provisioning (not a migration): the one direct privilege the entry's startup preflight
   // requires of the runtime login — the ledger read postgresStartupPreflight.ts checks for.
-  await owner.unsafe(`grant select on public.schema_migrations to ${RUNTIME_LOGIN}`);
+  await owner.unsafe(`grant select on public.schema_migrations to ${RUNTIME_LOGIN}; create policy tmpos_runtime_ledger_read on public.schema_migrations for select to ${RUNTIME_LOGIN} using (true)`);
 });
 
 const CANONICAL_RATE_KEY = Buffer.alloc(32, 7);

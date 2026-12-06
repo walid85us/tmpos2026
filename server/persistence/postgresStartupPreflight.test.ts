@@ -8,7 +8,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  APPROVED_ROLE_GRANTS, LEDGER_READ_GRANT, PREFLIGHT_BOUNDS, REQUIRED_MIGRATIONS, RUNTIME_PRIVILEGE_ROLES,
+  APPROVED_ROLE_GRANTS, LEDGER_READ_GRANT, LEDGER_READ_POLICY, PREFLIGHT_BOUNDS, REQUIRED_MIGRATIONS, RUNTIME_PRIVILEGE_ROLES,
   createPostgresStartupPreflight, evaluateMigrationLedger, evaluateParameterLogging, evaluateRuntimeLogin,
 } from './postgresStartupPreflight.js';
 import type {
@@ -133,6 +133,21 @@ test('evaluateRuntimeLogin: one targeted case per violation code', () => {
   ];
   for (const [code, facts] of cases) {
     assert.deepEqual(evaluateRuntimeLogin(facts), [code], `${code}: ${JSON.stringify(facts)}`);
+  }
+});
+
+test('B1 evaluateRuntimeLogin: the ledger read policy is allowed beside the grant, never required; any other policy line is unexpected', () => {
+  assert.deepEqual(evaluateRuntimeLogin({ ...BASE_FACTS, loginGrants: [LEDGER_READ_GRANT, LEDGER_READ_POLICY] }), []);
+  assert.deepEqual(evaluateRuntimeLogin({ ...BASE_FACTS, loginGrants: [LEDGER_READ_GRANT] }), []);
+  assert.deepEqual(evaluateRuntimeLogin({ ...BASE_FACTS, loginGrants: [LEDGER_READ_POLICY] }), ['login_ledger_read_missing']);
+  for (const other of [
+    'r|policy|other_policy on public.schema_migrations|SELECT,PERMISSIVE,ROW SECURITY',
+    'r|policy|tmpos_runtime_ledger_read on public.schema_migrations|ALL,PERMISSIVE,ROW SECURITY',
+    'r|policy|tmpos_runtime_ledger_read on public.schema_migrations|SELECT,RESTRICTIVE,ROW SECURITY',
+    'r|policy|tmpos_runtime_ledger_read on public.customers|SELECT,PERMISSIVE,ROW SECURITY',
+  ]) {
+    assert.deepEqual(evaluateRuntimeLogin({ ...BASE_FACTS, loginGrants: [LEDGER_READ_GRANT, LEDGER_READ_POLICY, other] }),
+      ['login_privilege_unexpected'], other);
   }
 });
 
@@ -570,7 +585,10 @@ test('evaluateRuntimeLogin: several violations at once are all collected, sorted
 const GOLDEN_ROWS: readonly LedgerRowFacts[] = Object.freeze(
   REQUIRED_MIGRATIONS.map((m) => Object.freeze({ version: m.version, checksum: m.checksum, dirty: false, finished: true })),
 );
-const GOLDEN_LEDGER: LedgerFacts = Object.freeze({ present: true, readable: true, rows: GOLDEN_ROWS });
+/** The approved ledger access (B1, Option B): row security enabled and not forced, and its one policy the approved read. */
+const LEDGER_ACCESS = Object.freeze({ rowSecurity: true, forcedRowSecurity: false, policies: 1, approvedPolicies: 1 });
+const NO_LEDGER_ACCESS = Object.freeze({ rowSecurity: false, forcedRowSecurity: false, policies: 0, approvedPolicies: 0 });
+const GOLDEN_LEDGER: LedgerFacts = Object.freeze({ present: true, readable: true, ...LEDGER_ACCESS, rows: GOLDEN_ROWS });
 
 test('evaluateMigrationLedger: the exact required chain, clean and finished, clears every check', () => {
   assert.deepEqual(evaluateMigrationLedger(GOLDEN_LEDGER), []);
@@ -578,19 +596,19 @@ test('evaluateMigrationLedger: the exact required chain, clean and finished, cle
 
 test('evaluateMigrationLedger: each ledger code', () => {
   const withRow = (index: number, patch: Partial<LedgerRowFacts>): LedgerFacts =>
-    ({ present: true, readable: true, rows: GOLDEN_ROWS.map((r, i) => (i === index ? { ...r, ...patch } : r)) });
+    ({ present: true, readable: true, ...LEDGER_ACCESS, rows: GOLDEN_ROWS.map((r, i) => (i === index ? { ...r, ...patch } : r)) });
   const cases: Array<[LedgerViolation, LedgerFacts]> = [
-    ['migration_ledger_missing', { present: false, readable: false, rows: [] }],
-    ['migration_ledger_missing', { present: false, readable: true, rows: [] }],
-    ['migration_ledger_unreadable', { present: true, readable: false, rows: [] }],
+    ['migration_ledger_missing', { present: false, readable: false, ...NO_LEDGER_ACCESS, rows: [] }],
+    ['migration_ledger_missing', { present: false, readable: true, ...NO_LEDGER_ACCESS, rows: [] }],
+    ['migration_ledger_unreadable', { present: true, readable: false, ...NO_LEDGER_ACCESS, rows: [] }],
     // Migration 040 (the public functions' search_path) is required now, so the first version this runtime does not know is 041.
-    ['migration_unknown', { present: true, readable: true, rows: [...GOLDEN_ROWS, { version: '041', checksum: 'f'.repeat(64), dirty: false, finished: true }] }],
+    ['migration_unknown', { present: true, readable: true, ...LEDGER_ACCESS, rows: [...GOLDEN_ROWS, { version: '041', checksum: 'f'.repeat(64), dirty: false, finished: true }] }],
     ['migration_dirty', withRow(0, { dirty: true })],
     ['migration_dirty', withRow(0, { finished: false })],
     ['migration_checksum_mismatch', withRow(0, { checksum: '0'.repeat(64) })],
     ['migration_checksum_mismatch', withRow(0, { checksum: 'not-a-checksum' })],
-    ['migration_missing', { present: true, readable: true, rows: GOLDEN_ROWS.slice(0, -1) }], // 032 absent, above the newest recorded
-    ['migration_not_contiguous', { present: true, readable: true, rows: GOLDEN_ROWS.filter((r) => r.version !== '007') }], // gap below 032
+    ['migration_missing', { present: true, readable: true, ...LEDGER_ACCESS, rows: GOLDEN_ROWS.slice(0, -1) }], // 032 absent, above the newest recorded
+    ['migration_not_contiguous', { present: true, readable: true, ...LEDGER_ACCESS, rows: GOLDEN_ROWS.filter((r) => r.version !== '007') }], // gap below 032
   ];
   for (const [code, facts] of cases) {
     assert.deepEqual(evaluateMigrationLedger(facts), [code], `${code}: ${JSON.stringify(facts)}`);
@@ -604,21 +622,49 @@ test('evaluateMigrationLedger: each ledger code', () => {
     { version: '001', checksum: GOLDEN_ROWS[0].checksum, dirty: 'no', finished: true },
     { version: '001', checksum: GOLDEN_ROWS[0].checksum, dirty: false, finished: 0 },
   ]) {
-    const violations = evaluateMigrationLedger({ present: true, readable: true, rows: [malformed] });
+    const violations = evaluateMigrationLedger({ present: true, readable: true, ...LEDGER_ACCESS, rows: [malformed] });
     assert.ok(violations.includes('migration_ledger_malformed'), JSON.stringify(malformed));
   }
   // The 40 required rows plus a second, clean, identical row for '040': the key no longer holds — malformed,
   // and nothing else (every required version is still recorded exactly once as far as the chain is concerned).
   assert.deepEqual(
-    evaluateMigrationLedger({ present: true, readable: true, rows: [...GOLDEN_ROWS, GOLDEN_ROWS[GOLDEN_ROWS.length - 1]] }),
+    evaluateMigrationLedger({ present: true, readable: true, ...LEDGER_ACCESS, rows: [...GOLDEN_ROWS, GOLDEN_ROWS[GOLDEN_ROWS.length - 1]] }),
     ['migration_ledger_malformed'],
   );
+});
+
+test('B1 evaluateMigrationLedger: row security and the ledger policy are checked before the rows, and alone', () => {
+  const at = (patch: Partial<LedgerFacts>): LedgerFacts => ({ ...GOLDEN_LEDGER, ...patch });
+  const RS = 'migration_ledger_row_security_unapproved';
+  const MISSING = 'migration_ledger_policy_missing';
+  const UNEXPECTED = 'migration_ledger_policy_unexpected';
+  // Sorted, as every evaluator answers.
+  const cases: Array<[string, LedgerFacts, LedgerViolation[]]> = [
+    ['row security off', at({ rowSecurity: false }), [RS]],
+    ['row security forced', at({ forcedRowSecurity: true }), [RS]],
+    ['row security off and forced', at({ rowSecurity: false, forcedRowSecurity: true }), [RS]],
+    ['no policy', at({ policies: 0, approvedPolicies: 0 }), [MISSING]],
+    ['one policy, not the approved one', at({ policies: 1, approvedPolicies: 0 }), [MISSING, UNEXPECTED]],
+    ['the approved policy and another', at({ policies: 2, approvedPolicies: 1 }), [UNEXPECTED]],
+    ['two approved policies (cannot exist: names are unique per table)', at({ policies: 2, approvedPolicies: 2 }), [MISSING]],
+    ['row security off, no policy', at({ rowSecurity: false, policies: 0, approvedPolicies: 0 }), [MISSING, RS]],
+    ['forced, an unapproved policy', at({ forcedRowSecurity: true, policies: 1, approvedPolicies: 0 }), [MISSING, UNEXPECTED, RS]],
+    ['forced, an extra policy', at({ forcedRowSecurity: true, policies: 3, approvedPolicies: 1 }), [UNEXPECTED, RS]],
+    // Through an unapproved policy the rows are no evidence, so a ledger that also reads empty answers only the access codes.
+    ['no policy and no rows', at({ policies: 0, approvedPolicies: 0, rows: [] }), [MISSING]],
+    ['row security off and a dirty row', at({ rowSecurity: false, rows: [{ ...GOLDEN_ROWS[0], dirty: true }] }), [RS]],
+  ];
+  for (const [name, facts, expected] of cases) {
+    assert.deepEqual(evaluateMigrationLedger(facts), expected, name);
+  }
+  // The approved access over an empty ledger still answers the chain codes: the access codes do not mask them.
+  assert.deepEqual(evaluateMigrationLedger(at({ rows: [] })), ['migration_missing']);
 });
 
 // --- D. createPostgresStartupPreflight over a FAKE SupervisedPgClient (no database) ----------------------
 
 type Row = Readonly<Record<string, unknown>>;
-type QueryKind = 'connect' | 'login' | 'memberships' | 'reached' | 'owned' | 'grants' | 'database' | 'exposure' | 'ledgerAccess' | 'ledgerRows' | 'clock';
+type QueryKind = 'connect' | 'login' | 'memberships' | 'reached' | 'owned' | 'grants' | 'database' | 'exposure' | 'ledgerAccess' | 'ledgerSecurity' | 'ledgerRows' | 'clock';
 
 /** Which of the preflight's fixed statements `text` is, by a substring only that statement's text carries. */
 function classify(text: string): QueryKind {
@@ -632,6 +678,7 @@ function classify(text: string): QueryKind {
   if (text.includes('is_login')) return 'grants';
   if (text.includes('database_create')) return 'database';
   if (text.includes('has_table_privilege')) return 'ledgerAccess';
+  if (text.includes('relforcerowsecurity')) return 'ledgerSecurity';
   if (text.includes('finished_at')) return 'ledgerRows';
   if (text.includes('as database_clock')) return 'clock';
   throw new Error(`fakeClient: unrecognized statement: ${text.slice(0, 120)}`);
@@ -660,6 +707,7 @@ const GOLDEN_GRANT_ROWS: readonly Row[] = Object.freeze([
 ]);
 const GOLDEN_DATABASE_ROW: Row = Object.freeze({ database_create: false, database_temporary: false, schema_create: 0 });
 const GOLDEN_LEDGER_ACCESS_ROW: Row = Object.freeze({ present: true, readable: true });
+const GOLDEN_LEDGER_SECURITY_ROW: Row = Object.freeze({ row_security: true, forced: false, policies: 1, approved: 1 });
 const GOLDEN_LEDGER_ROW_ROWS: readonly Row[] = Object.freeze(
   REQUIRED_MIGRATIONS.map((m) => Object.freeze({ version: m.version, checksum: m.checksum, dirty: false, finished: true })),
 );
@@ -673,6 +721,7 @@ const GOLDEN: Readonly<Record<QueryKind, readonly Row[]>> = Object.freeze({
   grants: GOLDEN_GRANT_ROWS,
   database: Object.freeze([GOLDEN_DATABASE_ROW]),
   ledgerAccess: Object.freeze([GOLDEN_LEDGER_ACCESS_ROW]),
+  ledgerSecurity: Object.freeze([GOLDEN_LEDGER_SECURITY_ROW]),
   ledgerRows: GOLDEN_LEDGER_ROW_ROWS,
   clock: Object.freeze([Object.freeze({ database_clock: '2001-02-03T04:05:06.789012Z' })]),
 });
@@ -789,13 +838,36 @@ test('migrationLedger: over the golden facts, uses PREFLIGHT_BOUNDS, and answers
 test('migrationLedger: reads the ledger rows only when the relation is present and readable', async () => {
   const never = new Error('rows must never be queried when the relation is absent or unreadable');
   for (const access of [{ present: false, readable: false }, { present: false, readable: true }]) {
-    const { client } = fakeClient({ ledgerAccess: [access], ledgerRows: never });
+    const { client } = fakeClient({ ledgerAccess: [access], ledgerSecurity: never, ledgerRows: never });
     const violations = await createPostgresStartupPreflight({ client }).migrationLedger(new AbortController().signal);
     assert.deepEqual(violations, ['migration_ledger_missing']);
   }
-  const { client } = fakeClient({ ledgerAccess: [{ present: true, readable: false }], ledgerRows: never });
+  const { client } = fakeClient({ ledgerAccess: [{ present: true, readable: false }], ledgerSecurity: never, ledgerRows: never });
   const violations = await createPostgresStartupPreflight({ client }).migrationLedger(new AbortController().signal);
   assert.deepEqual(violations, ['migration_ledger_unreadable']);
+});
+
+test('B1 migrationLedger: reads row security and the policy counts, refuses with the access codes alone, and never reads the rows then', async () => {
+  // An unapproved policy's expression would run inside the rows query, so that query must not be sent at all.
+  const never = new Error('rows must never be queried while the ledger access is unapproved');
+  const cases: Array<[Row, LedgerViolation[]]> = [
+    [{ row_security: false, forced: false, policies: 1, approved: 1 }, ['migration_ledger_row_security_unapproved']],
+    [{ row_security: true, forced: true, policies: 1, approved: 1 }, ['migration_ledger_row_security_unapproved']],
+    [{ row_security: true, forced: false, policies: 0, approved: 0 }, ['migration_ledger_policy_missing']],
+    [{ row_security: true, forced: false, policies: 1, approved: 0 }, ['migration_ledger_policy_missing', 'migration_ledger_policy_unexpected']],
+    [{ row_security: true, forced: false, policies: 2, approved: 1 }, ['migration_ledger_policy_unexpected']],
+  ];
+  for (const [security, expected] of cases) {
+    const { client } = fakeClient({ ledgerSecurity: [security], ledgerRows: never });
+    assert.deepEqual(await createPostgresStartupPreflight({ client }).migrationLedger(new AbortController().signal), expected, JSON.stringify(security));
+  }
+  // No row, or a non-boolean / non-count answer, is an invalid answer, never a pass.
+  for (const bad of [[], [{ ...GOLDEN_LEDGER_SECURITY_ROW, row_security: 'true' }], [{ ...GOLDEN_LEDGER_SECURITY_ROW, forced: null }],
+    [{ ...GOLDEN_LEDGER_SECURITY_ROW, policies: -1 }], [{ ...GOLDEN_LEDGER_SECURITY_ROW, approved: 'one' }]]) {
+    const { client } = fakeClient({ ledgerSecurity: bad });
+    await assert.rejects(() => createPostgresStartupPreflight({ client }).migrationLedger(new AbortController().signal),
+      /preflight_answer_invalid/, JSON.stringify(bad));
+  }
 });
 
 // --- M7A-CUSTOMERS-P2 — the parameter-logging guard (the tenant entry's) ------------------------------------------------

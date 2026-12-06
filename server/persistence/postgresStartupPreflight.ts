@@ -22,8 +22,12 @@
 // THE APPROVED RUNTIME BOUNDARY (the source of truth is migrations 005–040; docs/phase-4/08 G-DBROLE):
 //   - the login: LOGIN, NOSUPERUSER, NOCREATEROLE, NOCREATEDB, NOREPLICATION, NOBYPASSRLS; its session runs as itself (no role
 //     switch, however a role default might ask for one); it owns nothing; its one direct privilege is SELECT on
-//     public.schema_migrations, without grant option — the read the ledger question needs. No migration grants it: G-DBROLE
-//     provisioning does, beside the two memberships;
+//     public.schema_migrations, without grant option, and the one policy naming it is LEDGER_READ_POLICY_NAME on that
+//     ledger — together the read the ledger question needs. No migration creates either: G-DBROLE provisioning does,
+//     beside the two memberships (docs/phase-4/02 §2.1). The ledger question, not this one, proves that policy is the
+//     approved one: SELECT only, permissive, addressed to this login alone, `true`, the ledger's only policy, row
+//     security enabled and not forced. A role granted membership IN the login would share that read; provisioning
+//     grants none, and no question here looks for one;
 //   - its memberships: exactly tmpos_app and tmpos_audit_writer (migration 005), each inherited and neither with ADMIN OPTION.
 //     Those two are members of nothing — not even of each other — so the login reaches no other role, and no membership
 //     option, by any path. Every membership is followed whatever its options: one granted WITH INHERIT FALSE, SET TRUE
@@ -107,6 +111,12 @@ export const RUNTIME_PRIVILEGE_ROLES: Readonly<Record<string, string>> = Object.
 
 /** The login's one direct privilege, as a grant line (grantee omitted): SELECT on the ledger, without grant option. */
 export const LEDGER_READ_GRANT = 'a|table|public.schema_migrations|SELECT';
+
+/** The ledger's one row-security policy (B1, Option B), which G-DBROLE provisioning creates for the runtime login. */
+export const LEDGER_READ_POLICY_NAME = 'tmpos_runtime_ledger_read';
+
+/** That policy as a line of the login's own mentions: SELECT, permissive, on a ledger that enforces row security. */
+export const LEDGER_READ_POLICY = `r|policy|${LEDGER_READ_POLICY_NAME} on public.schema_migrations|SELECT,PERMISSIVE,ROW SECURITY`;
 
 /**
  * Every object whose ACL or policy names a privilege role after migrations 001–040, as `role|kind|type|identity|privileges`:
@@ -258,6 +268,9 @@ export type LedgerViolation =
   | 'migration_ledger_missing'
   | 'migration_ledger_unreadable'
   | 'migration_ledger_malformed'
+  | 'migration_ledger_row_security_unapproved'
+  | 'migration_ledger_policy_missing'
+  | 'migration_ledger_policy_unexpected'
   | 'migration_missing'
   | 'migration_not_contiguous'
   | 'migration_unknown'
@@ -353,10 +366,22 @@ export interface LedgerRowFacts {
   readonly finished: unknown;
 }
 
-/** What the ledger question read: whether the relation exists, whether the login may read it, and its rows when it may. */
+/**
+ * What the ledger question read: whether the relation exists, whether the login may read it, and, when it may, the row
+ * security the login reads it through and its rows.
+ */
 export interface LedgerFacts {
   readonly present: boolean;
   readonly readable: boolean;
+  /** Row security on the ledger: enabled, and forced. */
+  readonly rowSecurity: boolean;
+  readonly forcedRowSecurity: boolean;
+  /**
+   * Policies on the ledger: all of them, and those exactly the approved runtime read — named LEDGER_READ_POLICY_NAME,
+   * SELECT, permissive, addressed to this login alone, `using (true)`, no WITH CHECK.
+   */
+  readonly policies: number;
+  readonly approvedPolicies: number;
   readonly rows: readonly LedgerRowFacts[];
 }
 
@@ -375,7 +400,8 @@ export function evaluateRuntimeLogin(facts: RuntimeLoginFacts): RuntimeLoginViol
   if (login.bypassRls) found.add('login_bypassrls');
   if (!login.ownRole) found.add('login_role_switched');
   if (facts.loginOwned !== 0) found.add('login_owns_objects');
-  if (facts.loginGrants.some((grant) => grant !== LEDGER_READ_GRANT)) found.add('login_privilege_unexpected');
+  // The ledger policy is allowed here and required by the ledger question, which reads its target, command and predicate.
+  if (facts.loginGrants.some((grant) => grant !== LEDGER_READ_GRANT && grant !== LEDGER_READ_POLICY)) found.add('login_privilege_unexpected');
   if (!facts.loginGrants.includes(LEDGER_READ_GRANT)) found.add('login_ledger_read_missing');
 
   const approved = Object.keys(RUNTIME_PRIVILEGE_ROLES);
@@ -417,10 +443,25 @@ export function evaluateRuntimeLogin(facts: RuntimeLoginFacts): RuntimeLoginViol
 
 const CHECKSUM_RE = /^[0-9a-f]{64}$/;
 
+/**
+ * The access half of the ledger judgment, shared with readLedger. The login sees only the rows a policy shows it, so its
+ * rows are evidence only through the approved policy: one that shows every row to this login, with nothing else on the
+ * ledger to narrow it. Otherwise the rows prove nothing, and are not read. Pure.
+ */
+function ledgerAccessViolations(facts: Omit<LedgerFacts, 'rows'>): LedgerViolation[] {
+  const access = new Set<LedgerViolation>();
+  if (!facts.rowSecurity || facts.forcedRowSecurity) access.add('migration_ledger_row_security_unapproved');
+  if (facts.approvedPolicies !== 1) access.add('migration_ledger_policy_missing');
+  if (facts.policies !== facts.approvedPolicies) access.add('migration_ledger_policy_unexpected');
+  return sortedUnique(access);
+}
+
 /** The ledger judgment: [] when the ledger is exactly REQUIRED_MIGRATIONS, clean and finished; else every violation found. Pure. */
 export function evaluateMigrationLedger(facts: LedgerFacts): LedgerViolation[] {
   if (!facts.present) return ['migration_ledger_missing'];
   if (!facts.readable) return ['migration_ledger_unreadable'];
+  const access = ledgerAccessViolations(facts);
+  if (access.length > 0) return access;
   const found = new Set<LedgerViolation>();
   const required = new Map(REQUIRED_MIGRATIONS.map((m) => [m.version, m.checksum]));
   const recorded = new Set<string>();
@@ -657,9 +698,27 @@ async function readLedger(sql: PgTransactionScope): Promise<LedgerFacts> {
       coalesce(pg_catalog.has_table_privilege(pg_catalog.to_regclass('public.schema_migrations'), 'SELECT'), false) as readable`);
   const present = bool(access?.present);
   const readable = bool(access?.readable);
-  if (!present || !readable) return { present, readable, rows: [] };
+  const none = { rowSecurity: false, forcedRowSecurity: false, policies: 0, approvedPolicies: 0, rows: [] };
+  if (!present || !readable) return { present, readable, ...none };
+  const [security] = rowsOf(await sql`select c.relrowsecurity as row_security, c.relforcerowsecurity as forced,
+      (select pg_catalog.count(*)::int from pg_catalog.pg_policy p where p.polrelid = c.oid) as policies,
+      (select pg_catalog.count(*)::int from pg_catalog.pg_policy p
+        where p.polrelid = c.oid and p.polname = ${LEDGER_READ_POLICY_NAME} and p.polcmd = 'r' and p.polpermissive
+          and p.polroles = array[(select l.oid from pg_catalog.pg_roles l where l.rolname = session_user)]::pg_catalog.oid[]
+          and pg_catalog.pg_get_expr(p.polqual, p.polrelid) = 'true' and p.polwithcheck is null) as approved
+    from pg_catalog.pg_class c where c.oid = pg_catalog.to_regclass('public.schema_migrations')`);
+  if (security === undefined) throw invalidAnswer();
+  const facts: LedgerFacts = {
+    present, readable,
+    rowSecurity: bool(security.row_security), forcedRowSecurity: bool(security.forced),
+    policies: count(security.policies), approvedPolicies: count(security.approved),
+    rows: [],
+  };
+  // An unapproved policy's expression never runs here. Only the ledger owner can swap a policy between this statement and
+  // the next, and the supervised client admits no LOCK statement to stop it.
+  if (ledgerAccessViolations(facts).length > 0) return facts;
   const rows = rowsOf(await sql`select version, checksum, dirty, finished_at is not null as finished from public.schema_migrations`);
-  return { present, readable, rows: rows.map((r) => ({ version: r.version, checksum: r.checksum, dirty: r.dirty, finished: r.finished })) };
+  return { ...facts, rows: rows.map((r) => ({ version: r.version, checksum: r.checksum, dirty: r.dirty, finished: r.finished })) };
 }
 
 async function readParameterLogging(sql: PgTransactionScope): Promise<ParameterLoggingFacts> {

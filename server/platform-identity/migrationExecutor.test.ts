@@ -2818,6 +2818,9 @@ test('H2-G: db.pooler.supabase.com sits in BOTH grammars and the claim guard is 
 interface FakeLedgerShape {
   relkind?: string | null;
   rls?: boolean;
+  /** relforcerowsecurity and row_security_active(): left out of the catalog row when undefined. */
+  forced?: boolean;
+  active?: boolean;
   checks?: string[];
   pkCols?: string | null;
   columns?: { name: string; type: string; notnull: boolean; def: string | null; generated?: string; identity?: string }[];
@@ -2840,7 +2843,10 @@ function fakeLedgerCatalog(s: FakeLedgerShape): CatalogReadPort {
         return [];
       }
       if (text.includes('c.relkind::text as kind')) {
-        return s.relkind === null || s.relkind === undefined ? [] : [{ kind: s.relkind, rls: s.rls === true }];
+        return s.relkind === null || s.relkind === undefined ? [] : [{
+          kind: s.relkind, rls: s.rls === true,
+          ...(s.forced === undefined ? {} : { forced: s.forced }), ...(s.active === undefined ? {} : { active: s.active }),
+        }];
       }
       // `attisdropped` appears ONLY in the column query. The structural primary-key query also
       // reads pg_attribute, so a looser matcher answered it with column rows.
@@ -2958,8 +2964,33 @@ test('C2B-M005-B0: the uniqueness contract is required, and compared STRUCTURALL
 test('C2B-M005-B0: a ledger relation with row security enabled is refused — it reads fail-OPEN', async () => {
   // A policy that hides every row makes readLedger return zero rows, and zero rows is this
   // system's evidence that a migration has never been applied.
+  // B1 (Option B): a catalog row that does not answer forced/active explicitly is still refused.
   const r = await verifyLedgerShape(fakeLedgerCatalog({ relkind: 'r', rls: true }));
-  assert.ok(r.failed.some((f) => /row-level security enabled/.test(f)), r.failed.join(' | '));
+  assert.ok(r.failed.some((f) => /row-level security/.test(f)), r.failed.join(' | '));
+  assert.ok(r.categories.includes('ROW_LEVEL_SECURITY'), r.categories.join(' | '));
+});
+
+test('B1 (Option B): row security enabled, not forced and not applying to the runner is the approved ledger — no category', async () => {
+  const r = await verifyLedgerShape(fakeLedgerCatalog({ relkind: 'r', rls: true, forced: false, active: false }));
+  assert.deepEqual(r.failed, []);
+  assert.ok(!r.categories.includes('ROW_LEVEL_SECURITY'), r.categories.join(' | '));
+});
+
+test('B1 (Option B): row security forced, applying to the runner, or not answered explicitly is ROW_LEVEL_SECURITY', async () => {
+  for (const shape of [
+    { forced: true, active: false }, { forced: false, active: true }, { forced: true, active: true },
+    {}, { forced: false }, { active: false },
+  ] as Array<Pick<FakeLedgerShape, 'forced' | 'active'>>) {
+    const r = await verifyLedgerShape(fakeLedgerCatalog({ relkind: 'r', rls: true, ...shape }));
+    assert.ok(r.categories.includes('ROW_LEVEL_SECURITY'), JSON.stringify(shape));
+    assert.ok(r.failed.some((f) => /row-level security is forced or applies to the migration runner/.test(f)), JSON.stringify(shape));
+  }
+  // With row security off, a forced ledger is still refused: the next setup enables row security, and FORCE would then
+  // subject the owner too. Whether row security would apply to this session does not matter while it is off.
+  const offForced = await verifyLedgerShape(fakeLedgerCatalog({ relkind: 'r', rls: false, forced: true, active: false }));
+  assert.ok(offForced.categories.includes('ROW_LEVEL_SECURITY'), offForced.categories.join(' | '));
+  const off = await verifyLedgerShape(fakeLedgerCatalog({ relkind: 'r', rls: false, forced: false, active: true }));
+  assert.deepEqual(off.failed, []);
 });
 
 test('C2B-M005-B0: a generated or identity contract column is refused before it breaks every insert', async () => {

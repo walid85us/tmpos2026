@@ -45,8 +45,8 @@ Authority moves from the browser to the server. Today the browser holds the role
 1. Configuration validation (`validateEntryConfig`) — required env vars (NODE_ENV, PORT, DATABASE_CA_CERT, APP_DATABASE_URL, RATE_LIMIT_KEY, IDEMPOTENCY_KEY, TRUSTED_PROXY_CIDRS, SESSION_ADMIN_ORIGINS, FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON), bounds checked, no values logged
 2. Database client creation — TLS verified against DATABASE_CA_CERT; nothing connects yet
 3. Database connectivity probe — one SELECT 1 on the app login; fails if TLS cannot verify, endpoint unreachable, credential refused
-4. Runtime login validation (preflight) — app login's role attributes (not superuser, NOBYPASSRLS, NOCREATEROLE, etc.), memberships (tmpos_app, tmpos_audit_writer), owned objects, and the one direct privilege (SELECT on public.schema_migrations — new G-DBROLE requirement)
-5. Migration ledger validation (preflight) — public.schema_migrations must be exactly the contiguous chain the runtime pins — 001–032 now — in order, all finished, no dirty rows, every checksum pinned; nothing is applied, rolled back or repaired
+4. Runtime login validation (preflight) — app login's role attributes (not superuser, NOBYPASSRLS, NOCREATEROLE, etc.), memberships (tmpos_app, tmpos_audit_writer), owned objects, the one direct privilege (SELECT on public.schema_migrations — new G-DBROLE requirement) and the one policy naming the login (`tmpos_runtime_ledger_read` on that ledger)
+5. Migration ledger validation (preflight) — the login reads the ledger only through its row-security policy, so the policy is checked first: row security enabled and not forced on the ledger, and `tmpos_runtime_ledger_read` its only policy — `SELECT`, permissive, addressed to the login alone, `using (true)`, no `WITH CHECK` (otherwise `migration_ledger_row_security_unapproved`, `migration_ledger_policy_missing` or `migration_ledger_policy_unexpected`, and the rows are not read). Then public.schema_migrations must be exactly the contiguous chain the runtime pins — 001–040 now — in order, all finished, no dirty rows, every checksum pinned; nothing is applied, rolled back or repaired
 6. Sessions and transactions composition — admin boundary only (SESSION_TENANT_ORIGINS not read); served route inventory validated against SHIPPING_ROUTES exactly; any missing or extra route refuses
 7. Dependency probes — the idempotency store and the command-transaction port answer their read-only probes
 8. Rate-limit key fingerprint registration and validation — migration 014 registers the fingerprint atomically when none exists, rejects mismatches, refuses if store is read-only or unreachable; registration happens before any request can spend an allowance
@@ -77,7 +77,40 @@ The app login (`APP_DATABASE_URL`'s user) must hold:
 - Role attributes: `LOGIN`, `NOSUPERUSER`, `NOCREATEROLE`, `NOCREATEDB`, `NOREPLICATION`, `NOBYPASSRLS`
 - Memberships: `tmpos_app` (inherited), `tmpos_audit_writer` (inherited) — no ADMIN OPTION
 - Direct privilege: `SELECT` on `public.schema_migrations` (no grant option) — this single direct privilege is new and must be provisioned by G-DBROLE; no migration grants it
+- Ledger read policy: exactly one policy on `public.schema_migrations`, named `tmpos_runtime_ledger_read` — `FOR SELECT`, permissive, `TO` the app login alone, `USING (true)`, no `WITH CHECK`. A role granted membership in the app login would share both the privilege and the policy; provisioning grants none, and the preflight does not look for one. Row security on the ledger is enabled and never forced: the migration executor enables it whenever it creates or writes the ledger, in the same transaction. It refuses to read or write a ledger whose row security applies to the migration runner, and refuses to write a forced one. The table owner (the migration runner) is not subject to it; the app login sees the ledger rows only through this policy. Like the privilege, no migration creates it: G-DBROLE provisioning does
 - Owns nothing; no CREATE or TEMPORARY on the database; no CREATE on any schema
+
+Provisioning order: the owner/migration principal applies migrations 001–040 first (migration 005 creates `tmpos_app` and `tmpos_audit_writer`, and the executor leaves the ledger with row security enabled), then provisions the app login, as that same owner. The executor resets the ledger's access only when it writes the ledger, that is, when it applies a migration or adopts a baseline. If an executor older than this one wrote the ledger last, row security on it is still off and may be forced, and the Data API roles may still hold privileges on it. Run these first, as the owner (on plain PostgreSQL, drop the roles that do not exist from the revoke):
+
+```sql
+alter table public.schema_migrations no force row level security, enable row level security;
+revoke all on table public.schema_migrations from public, anon, authenticated, service_role;
+```
+
+A revoke removes only direct grants, so check effective access before going on. This must return no rows; a row names a role that still reaches the ledger, for example through an inherited role membership or another grantor, and that access must be removed first:
+
+```sql
+select r as still_reaches_ledger
+from unnest(array['public', 'anon', 'authenticated', 'service_role']) as r
+where case when r = 'public' or exists (select 1 from pg_roles where rolname = r) then
+    has_table_privilege(r, 'public.schema_migrations', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+    or has_any_column_privilege(r, 'public.schema_migrations', 'SELECT, INSERT, UPDATE, REFERENCES')
+    or case when current_setting('server_version_num')::int >= 170000
+            then has_table_privilege(r, 'public.schema_migrations', 'MAINTAIN') else false end
+  else false end;
+```
+
+Then:
+
+```sql
+create role <app_login> login nosuperuser nocreatedb nocreaterole noreplication nobypassrls inherit;  -- credential set out of band
+grant tmpos_app to <app_login>;
+grant tmpos_audit_writer to <app_login>;
+grant select on public.schema_migrations to <app_login>;
+create policy tmpos_runtime_ledger_read on public.schema_migrations for select to <app_login> using (true);
+```
+
+Only the table owner, or a role that holds its privileges, can create the policy. Its name is fixed, so one database serves one app login. Provision it only after the migrations: the memberships need migration 005's roles, and adopting 001–004 as a baseline refuses a database that already has a policy in `public`. `PUBLIC`, `anon`, `authenticated` and `service_role` get nothing on the ledger: the executor revokes their table and column privileges and refuses to write while any of them still reaches it, including through an inherited role membership. `service_role` keeps its privileges on every other object.
 
 **Admin host boundary (real-edge requirement, not proven here):**
 Every request but `/health` and `/readiness` must carry a `Host` header exactly matching the entry's allowlist (derived from SESSION_ADMIN_ORIGINS; e.g., `admin.m6ep.test`). Case-insensitive comparison; `X-Forwarded-Host` is never read. A request with no Host or a mismatched Host gets a bounded 404 before the rate limiter is consulted. A malformed or empty Host list is not a request outcome: it refuses startup (`host_invalid`), and an admin origin whose host could not be served is already refused in configuration. This requires the real edge (a proxy or load balancer in front of the runtime) to route only the admin hostname to this entry and pass the Host header unaltered, or to reject any other hostname — not proven at this stage (G-UNAUTH dependency). The listener pins Node's strict HTTP parser (`insecureHTTPParser: false`, `server/runtime/app.ts`), so a process-wide `--insecure-http-parser` does not loosen it.
