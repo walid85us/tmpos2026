@@ -36,6 +36,83 @@
 
 M7 ordering rationale is in [06 Module Migration Map](./06-module-migration-map-m7.md).
 
+### 1.1 POST-AUDIT-R1 (recorded 2026-12-17): owner decisions and adopted workstream sequence
+
+**This is a sequence of workstreams, not a milestone list.** It adds no milestone, renumbers none and reorders none: M0–M9 and M7a–M7h, and every unfinished domain, keep their M-numbers and their entry dependencies in the table above. "Milestone home" names where a workstream's work counts; "cross-cutting" means it executes under the named milestones' gates and creates no milestone. The "D" numbers below are POST-AUDIT-R1 owner decisions and are not the M5 owner decisions D1–D4 recorded under M5 (M5 D1 and M5 D4 in ADR-20, with M5 D4 also in the G-MIGRATE row of [08](./08-production-gate-and-risk-register.md); M5 D2 and M5 D3 in ADR-04; both ADRs in [10](./10-architecture-decision-records.md)). Documentation only; no step after this one is started by it. Nothing here is deployed, applied or run, and no gate in [08](./08-production-gate-and-risk-register.md) changes status.
+
+**Rule.** One workstream is active at a time. Each step starts only on its own owner approval. The order is the owner's approval order.
+
+| Step | Workstream | Milestone home | Scope notes | Approval |
+|---|---|---|---|---|
+| 1 | POST-AUDIT-R1 | cross-cutting (documentation) | docs 08/09/10 only; claims documentation established only | Owner |
+| 2 | Security Manifest Review | cross-cutting (G-UNAUTH, G-APPSEC, G-HARDCRED manifest entries) | POST-AUDIT-R1 D5 maps here: the two 2026-12-31 exceptions first, target 2026-12-21; also `TMPOS-HARDCODED-PIN-ACCESSCONTEXT` (expires 2027-01-31); no manifest entry changes before this step | Owner |
+| 3 | Repository & Windows Hardening | cross-cutting | hygiene, Windows compatibility, Node modernization, migration-byte integrity; CI enforcement and branch protection later, each separately approved (POST-AUDIT-R1 D6) | Owner |
+| 4 | Phase 4.0 M7b — Refunds D1-P0 decision pack | M7b | expected doc 19, PROPOSED — NOT ADOPTED; adoption is a separate owner decision; not created by POST-AUDIT-R1 | Owner |
+| 5 | Refunds Financial & Authorization Prerequisites | M7b | — | Owner |
+| 6 | CI Reliability Hardening | cross-cutting (CI) | IRH-11 and SIS-14 intermittent, cause unconfirmed; a passing rerun is not root-cause proof | Owner |
+| 7 | Managed Supabase Migration Readiness | M3 (G-MIGRATE, G-DBROLE) | tooling, recovery planning and a disposable PostgreSQL rehearsal; no hosted migration; any hosted apply is a separate authorization under the M5 decision D4 | Owner; separate authorization for any hosted action |
+| 8 | Refunds P1 | M7b | — | Owner |
+| 9 | Refunds P2+ | M7b | — | Owner |
+
+**Vocabulary (POST-AUDIT-R1 D2).** POST-AUDIT-R1 D2 is an owner decision that these nine statuses be kept distinct. The owner approved this nine-term framework on 2026-12-17 (POST-AUDIT-R1 closeout):
+- **documentation established:** written and status-worded; no code or run implied.
+- **implemented in source:** committed on a named SHA; not necessarily run anywhere.
+- **verified by disposable-environment CI:** named exact-commit run(s) passed named steps against disposable infrastructure only.
+- **historically manually accepted:** named checks observed by a named person on a dated build; expires for later trees; never UAT.
+- **hosted verified:** named checks run against a named hosted environment on a dated build, output saved.
+- **deployed:** running in a named environment under a recorded owner authorization.
+- **production ready:** every `BLOCKER` gate PASS, every `HIGH` gate PASS or explicitly owner-waived with documented risk ([08](./08-production-gate-and-risk-register.md) go-live rule), and a separate owner go-live authorization after M9.
+- **unverified:** no run, observation or proof; stated, never assumed.
+- **blocked:** cannot proceed until a named condition is met; the condition is named.
+
+Each term is a separate claim; none implies another. Assistant browser checks, automated tests and owner acceptance are distinct, and none substitutes for G-UAT. Documentation, source implementation, CI verification, historical manual acceptance (owner acceptance), hosted verification, deployment and production readiness stay distinct. A CI-verification claim needs identifiable evidence for its scope: the named run or runs and the named steps or suites that cover that scope. An owner-acceptance claim needs actual acceptance evidence: the named checks, observed by a named person on a dated build. Production readiness follows the rules of [08](./08-production-gate-and-risk-register.md) only. No term creates an automatic waiver or weakens a production-blocking gate.
+
+**Decisions recorded 2026-12-17 (POST-AUDIT-R1).**
+- **POST-AUDIT-R1 D1.** Refunds is the next M7b capability. Recorded against the M7B-CREDITNOTES "Next (2026-11-28)" bullet in §2 (M7). The sequence is the decision pack, "Phase 4.0 M7b — Refunds D1-P0 decision pack" (expected doc 19, PROPOSED — NOT ADOPTED, not created by POST-AUDIT-R1), then separately approved stages. The pack is to address these topics, which the owner listed; from them it will propose its entry conditions, and POST-AUDIT-R1 adopts none:
+  - the financial model and lifecycle;
+  - method, eligibility, limits and partial refunds;
+  - interaction with reversals, credit notes and void;
+  - prevention of over-refunds and concurrent duplicates;
+  - server-side authorization and identified approvers;
+  - recent authentication and segregation of duties;
+  - direct database routine audit and authority;
+  - tax, discount and rounding;
+  - restocking and inventory boundaries;
+  - uncertain outcomes, idempotency and reconciliation;
+  - PCI scope and external terminals;
+  - verification and QA evidence.
+
+  The pack must separate P1 entry requirements, P1 acceptance criteria and later UI or deployment requirements. Owner closeout (2026-12-17): audit findings F-001 and F-002 do not block drafting this documentation-only pack; they are material Refunds implementation and release concerns. The pack is to keep P1 entry prerequisites apart from implementation acceptance criteria, add no circular entry requirement and waive no legacy authorization risk. POST-AUDIT-R1 adopts no policy, approval role, invariant or migration number. Carried constraint: today's refund controls in the shop are client-side only (see M5-GAP11-P5-R1 in §2, M5). Browser-local and legacy refund behaviour is not authority for any rule, limit, approver or amount (G-HARDCRED, G-CLIENTAUTH).
+- **POST-AUDIT-R1 D2.** The phased roadmap and the source integrations stay; every status claim uses the vocabulary above.
+- **POST-AUDIT-R1 D3.** A limited, owner-approved sequencing exception, with exit conditions, is recorded in [ADR-54](./10-architecture-decision-records.md). It allows controlled documentation, source development and disposable-environment verification before a complete hosted M3. It does not declare M3 or M5 complete, waive managed migration, runtime-role security, tenant isolation, provisioning or entitlements, authorize hosted data changes, deployment or release, remove an acceptance criterion, or permit blocked work without separate approval. Owner closeout (2026-12-17): the number ADR-54 is approved. Its sequencing relief also extends to M7's applicable M5 and M6 entry dependencies; the M5 and M6 gates stay in force. It waives no source-level prerequisite, security obligation, hosted verification or production gate, and grants no implementation authorization by itself. It is reviewed at the completion of step 7 or before Refunds P1 (step 8) is authorized, whichever comes first, and ends when the applicable M3 exit conditions in ADR-54 are met or the owner withdraws it.
+- **POST-AUDIT-R1 D4.** Supabase/PostgreSQL remains the target. The move from Firebase and browser-local state continues; Firebase Auth is not assumed retired, and each cutover is its own decision. Recorded as an addendum to ADR-03 in [10](./10-architecture-decision-records.md). Owner closeout (2026-12-17): ADR-03's cutover restriction stands within its documented scope; any change to an adopted cutover restriction or to the Firebase Auth strategy needs a separate decision.
+- **POST-AUDIT-R1 D5.** The two security-manifest exceptions that expire 2026-12-31, `TMPOS-UNAUTH-IDENTITY-RESOLVE` (G-UNAUTH) and `TMPOS-VENDORED-PLUGIN-BUNDLE` (G-APPSEC), must be resolved before Refunds implementation or by 2026-12-31, whichever comes first; target 2026-12-21. The security-gate check compares each expiry with the current UTC date, so an entry left unresolved fails CI from 2027-01-01. Not a prerequisite for drafting the decision pack; the manifest is not changed by POST-AUDIT-R1. Owner closeout (2026-12-17): D5 maps to step 2, Security Manifest Review. Step 2 also takes in `TMPOS-HARDCODED-PIN-ACCESSCONTEXT` (G-HARDCRED, expires 2027-01-31); the two 2026-12-31 exceptions come first and the 2026-12-21 target stands. Every other entry keeps its recorded expiry (2027-01-31 to 2027-06-30) and its obligation. No manifest entry is changed now.
+- **POST-AUDIT-R1 D6.** The Windows directory is canonical. Repository hygiene, Windows compatibility, Node modernization and migration-byte integrity are a separate hardening workstream (step 3). CI enforcement and branch protection come later, each on its own approval; no repository or hosting setting is changed by POST-AUDIT-R1.
+
+**Domains keep their homes.** M0–M9, M7a–M7h and every unfinished domain keep their M-numbers and order. Homes, from the spine above and [06](./06-module-migration-map-m7.md):
+- employees and prospects (M7a);
+- POS sales and orders (M7b);
+- inventory consistency (M7b→M7c);
+- refunds, returns and payment reconciliation (M7b/M7d);
+- repairs (M7d);
+- shipping and supply chain (M7c/M7e);
+- integrated card payment (M7b, G-PCI);
+- plans, billing and server-side entitlements (M5(ii)/M7f);
+- tenant and store provisioning (M7h);
+- reporting and support (M7h: Command Center and Support Tools; tenant reporting has no named milestone, see below);
+- observability, backup, recovery and incident response (M8);
+- manual acceptance and production readiness (M9).
+
+**Domain observations (tracked; owner closeout 2026-12-17).** The owner directed that these be preserved and tracked. Milestone ownership and scope for each stay pending an owner decision; no milestone is renumbered, added or re-scoped, and no commercial policy is adopted.
+- Tenant reporting and cash-drawer/day-end reconciliation have no named milestone.
+- Provisioning is placed under M7h only by cross-reference.
+- Entitlements span M5(ii) and M7f, with no stated enforcement point for M7 routes.
+- `rma` appears under both M7c and M7d in [06](./06-module-migration-map-m7.md).
+- `credit_note` is listed under M7f in [06](./06-module-migration-map-m7.md) but was built under M7b (stage M7B-CREDITNOTES, §2 M7).
+- The Employees and Prospects status is not stated.
+
+**Cross-references.** Register: "Post-audit remediation register (POST-AUDIT-R1, 2026-12-17)" in [08](./08-production-gate-and-risk-register.md). Sequencing exception: [ADR-54](./10-architecture-decision-records.md) (POST-AUDIT-R1 D3). Target platform: the ADR-03 addendum in [10](./10-architecture-decision-records.md) (POST-AUDIT-R1 D4). Summary entry: "POST-AUDIT-R1 (recorded 2026-12-17)" in [08](./08-production-gate-and-risk-register.md).
+
 ---
 
 ## 2. Milestone detail
@@ -220,7 +297,7 @@ Expand the durable audit writer (seeded minimally in M3/M4) to **every** authori
 - **What remains.** The tenant boundary and its composition; refused attempts and the revocations no user asked for (doc 08 DA-65); deployment on the admin host (DA-9); the concurrent-revocation race. G-CPLOGIN and G-AUDIT stay OPEN. Residuals: DA-61 rewritten, DA-63–DA-69 new. **Next:** unchanged: owner decision D1 and the tenant boundary composition. *Current state: M5-ADMIN-REVOKE-P1 (above, in M5) has since closed the concurrent-revocation race for the administrative boundary in code; the other items stay open. M5-TENANT-SESSION-P1 (above, in M5) has since ordered and audited the tenant boundary's login, recent sign-in and logout in code; no entry composes that boundary, and refused attempts and unrequested revocations stay unaudited.*
 
 ### M7 — Vertical module migrations (M7a–M7h)
-Migrate each business domain from in-memory mock state to durable, server-authoritative persistence with tenant/store scoping, transactions, idempotency, and audit ([06](./06-module-migration-map-m7.md)). Notable: **M7b** builds the **integrated payment capability** (G-PCI, DECIDED — semi-integrated/tokenized, no cardholder data in TM POS2026, PCI category validated before production) with **STORE-owned gateway configuration** (Store Settings → Payments; initial **Stripe/Square/Adyen** connector catalog; OAuth/hosted merchant connection; store-scoped permissions) — the System Owner governs only the connector catalog ([05 §5.1](./05-canonical-data-ownership-and-api-db-contracts.md), [03 §8](./03-backend-control-plane-login-session-blueprint.md)) — and emits the durable **`inventory_obligation`** consumed by **M7c** under the **G-INVENTORY-CONSISTENCY** invariant (no sale claims a decrement without a durable/transactional/idempotent mutation-or-obligation + reconciliation). Each PII-holding slice implements its **domain-specific DSAR** export/correction/deletion behavior ([05 §6](./05-canonical-data-ownership-and-api-db-contracts.md)).
+Migrate each business domain from in-memory mock state to durable, server-authoritative persistence with tenant/store scoping, transactions, idempotency, and audit ([06](./06-module-migration-map-m7.md)). Notable: **M7b** builds the **integrated payment capability** (G-PCI, DECIDED — semi-integrated/tokenized, no cardholder data in TM POS2026, PCI category validated before production) with **STORE-owned gateway configuration** (Store Settings → Payments; initial **Stripe/Square/Adyen** connector catalog; OAuth/hosted merchant connection; store-scoped permissions) — the System Owner governs only the connector catalog ([05 §5.1](./05-canonical-data-ownership-and-api-db-contracts.md), [03 §8](./03-backend-control-plane-login-session-blueprint.md)) — and emits the durable **`inventory_obligation`** consumed by **M7c** under the **G-INVENTORY-CONSISTENCY** invariant (no sale claims a decrement without a durable/transactional/idempotent mutation-or-obligation + reconciliation). Each PII-holding slice implements its **domain-specific DSAR** export/correction/deletion behavior ([05 §6](./05-canonical-data-ownership-and-api-db-contracts.md)). *M7 work since POST-AUDIT-R1 proceeds under the sequencing exception [ADR-54](./10-architecture-decision-records.md) (POST-AUDIT-R1 D3); it authorizes no hosted data change, deployment or release, and the M7 entry dependencies are unchanged (2026-12-17, POST-AUDIT-R1).*
 
 **Progress — stage M7A-CUSTOMERS-P1 (the first tenant business route: a customer list):** owner decision D1 is decided for one tenant route, and the Customers domain gets its first durable table, in code only ([ADR-32](./10-architecture-decision-records.md)). **The route:** `GET /api/v1/customers` is a tenant-session route under the new canonical tenant route permission `view_customers` (the Customers domain at View or above), with a required trusted context, no body, no idempotency and no recent sign-in; it is a read, so a read-only actor may use it. The tenant comes only from the actor's one active tenant grant that the tenant authorizer selected, never from the path, query, a header, the cursor or a body. Its query is strict: `limit` 1–100 (default 50) and an opaque cursor, 23 canonical base64url characters naming the last customer of the previous page; anything else is a 400 before any read. It answers `{ customers: [{ id, name }], nextCursor }` and nothing else: no email, phone, group, tier, total spent or other money value. A lost grant is the generic 403; an outage, a timeout or a malformed answer is a bounded 503, never cached or synthetic data. **The permission:** `view_customers` is decided at tenant scope only, by the catalog's existing materializer and the tenant family ordering, with no second evaluator and no role-name branch. All four durable tenant roles hold it by default (`store_owner` Full, `manager` Full, `technician` View, `sales_staff` Create), a role edited in the client is not honoured server-side (DA-85), and a platform or store grant never satisfies it. Every other tenant and store key stays undecidable, and startup still refuses a route requiring one. **Migration 017** (`017_m7a_customer_directory`) owns its own schema, `tmpos_customer`, holding one table, its page index, and one `STABLE SECURITY DEFINER` routine, `m7a_customer_page`. The table, `customer`, holds an id, the owning tenant, and a name under the "C" collation that follows migration 009's display-name character rules with a 200-character limit (009 allows 120): 1–200 characters; no C0 control, DEL, C1 control, U+2028 or U+2029; no Bidi_Control character; and no leading or trailing whitespace. It has row security enabled with no policy, and no runtime role holds a privilege on it. In the same snapshot as a keyset page ordered by `(name, customer_id)`, the routine re-confirms the named tenant grant:
 - the account's status is on the allow-list `active`, `trialing`, `overdue` or `read_only`;
@@ -528,12 +605,12 @@ It returns each row's tenant id, and the adapter refuses (503) any row not namin
 
   SCN-24 passed, but its recent-sign-in path (signing in again when the server asks) stays UNVERIFIED: nothing in the run shows that path was taken. An earlier candidate run on `b46ae24`, 45523719987, failed in both of its attempts (Chromium did not start in attempt 1, DA-197; SCN-08's wording scan in attempt 2) and stays on record; `889bfc5` corrected that test.
 - **Verification boundary.** This is source integration only. No migration was applied to a managed database (039 exists in source and in CI's disposable PostgreSQL), and no deployment was authorized or made. QA stays deferred by the owner (2026-11-18). In [18](./18-m7b-credit-activity-read-design.md) §13, CA-36 (the rollback rehearsal) and CA-48 (the forward-repair runbook) stay open (not run), and CA-35 stays UNVERIFIED. G-APPSEC stays PARTIAL and production-blocking under its existing rule. The `main` run's dependency audit reported 0 critical and 0 high findings in production dependencies, and 0 critical and 10 high in the full dependency set. ICH-11 stays UNVERIFIED and CN-38 a deployment prerequisite. D-P2-14's production handling stays an open owner decision, F-2 and F-5 stay missing inputs and G-A11Y stays OPEN. DA-118, DA-132, DA-186 and DA-187 stay OPEN. No gate changes status: of the 37 gates, 29 are OPEN, 7 PARTIAL and 1 PASS at repository level. Nothing is deployed.
-- **Next (2026-11-28).** The credit-note slices that [16](./16-m7b-invoice-credit-note-decision-pack.md) and [17](./17-m7b-invoice-credit-note-p2-design.md) name are all in code. M7b is not complete: refunds (undecided, and excluded by [16](./16-m7b-invoice-credit-note-decision-pack.md)), POS sales, the integrated payment capability (G-PCI) and the inventory obligation remain (the M7b row of §1). No entry here names the next M7b slice, so choosing it is an owner decision. CN-P2 and the read still wait for [18](./18-m7b-credit-activity-read-design.md) §12's deployment gate, which includes every §13 row with CA-35, CA-36 and CA-48, migration evidence and owner-directed QA. They also wait for D-P2-14, CN-38 and a deployment authorization.
+- **Next (2026-11-28).** The credit-note slices that [16](./16-m7b-invoice-credit-note-decision-pack.md) and [17](./17-m7b-invoice-credit-note-p2-design.md) name are all in code. M7b is not complete: refunds (undecided, and excluded by [16](./16-m7b-invoice-credit-note-decision-pack.md)), POS sales, the integrated payment capability (G-PCI) and the inventory obligation remain (the M7b row of §1). No entry here names the next M7b slice, so choosing it is an owner decision. CN-P2 and the read still wait for [18](./18-m7b-credit-activity-read-design.md) §12's deployment gate, which includes every §13 row with CA-35, CA-36 and CA-48, migration evidence and owner-directed QA. They also wait for D-P2-14, CN-38 and a deployment authorization. *(Superseded 2026-12-17 on refunds only: POST-AUDIT-R1 decision D1 makes refunds the next M7b capability, beginning with a decision pack — expected doc 19, PROPOSED — NOT ADOPTED, not yet created; see §1.1.)*
 
 ### M8 — Observability, security hardening, backup, recovery, operational readiness
 Monitoring/alerting/SLOs; **security hardening** — webhook signature verification, web/transport hardening (CSP, security headers, HSTS, clickjacking/XSS), secret rotation/key management, the provider egress boundary, and **payment-connector monitoring + global incident-disablement + credential-rotation operations + PCI/security evidence** — plus backup & restore, incident response (elevated for a payment/PII platform), **operational privacy/DSAR workflow + monitoring + incident integration (G-PRIVACY)**, and performance & accessibility passes. M8 also runs the **G-HIST bounded read-only investigation**: attempt to retrieve existing authorized historical evidence (Cloud Audit Logs / version history) **without enabling new retroactive collection**; classify it if present. **Note:** the *unconditional* remediations (open SSRF `label-proxy`, unauthenticated Shipping API, unauthenticated identity write, in-memory secrets) are pulled **earlier into M3** and are not deferred here; and any M8 gate a specific domain needs sooner (e.g. secret encryption/rotation for shipping in M7e) **attaches to the earliest milestone that needs it** rather than waiting for M8.
 
-**Progress — stage SUPABASE-ADVISOR-P1 (2026-12-05; dependency remediation `94e41ee` and migration 040 integrated on `main` at `87e7a8c`; hosted DEV hardening C1–C3 applied by hand; recorded 2026-12-05; the Advisor refresh, B1 and leaked-password protection remain open):** the Supabase Advisor's security and performance findings for the hosted DEV project were triaged. They led to two source changes on `main` and three owner-approved change sets applied by hand to hosted DEV, outside the migration ledger. This entry is the primary record. The G-APPSEC row of [08](./08-production-gate-and-risk-register.md) carries the dependency reading.
+**Progress — stage SUPABASE-ADVISOR-P1 (2026-12-05; dependency remediation `94e41ee` and migration 040 integrated on `main` at `87e7a8c`; hosted DEV hardening C1–C3 applied by hand; recorded 2026-12-05; the Advisor refresh, B1 and leaked-password protection remain open):** the Supabase Advisor's security and performance findings for the hosted DEV project were triaged. They led to two source changes on `main` and three owner-approved change sets applied by hand to hosted DEV, outside the migration ledger. This entry is the primary record. The G-APPSEC row of [08](./08-production-gate-and-risk-register.md) carries the dependency reading. *(Reconciliation 2026-12-17, POST-AUDIT-R1.)* B1 has since been decided, implemented and integrated in source by stage F1/B1 (see its progress entry below); hosted B1 verification remains open.
 - **Source-integration closeout (2026-12-05).** `main` was fast-forwarded twice, with no merge.
   - **Dependency remediation**, from `fe1bafa02fe2666c5e97094821f6bce07cc78c7d` to `94e41eefcf22d7dd06791edc6220bfa609c9e20a`. The `ws` 8 override and the lockfile were refreshed (`package.json` and `package-lock.json` only). See the dependency bullet below.
   - **Migration 040**, from `94e41ee` to `87e7a8c652a7c4041238d4ee7bb8fbd960ef5b0e`. `040_m6_public_function_search_path` sets `search_path = pg_catalog, pg_temp` on four existing public-schema routines from migrations 001 and 002: `set_platform_identity_updated_at()`, `set_updated_at_timestamp()`, `audit_metadata_is_flat(jsonb)` and `reject_audit_event_mutation()`. Apart from a transaction-local `set local search_path`, it contains nothing else, and its down file reverses it. This is the setting the later migrations' routines already pin ([05](./05-canonical-data-ownership-and-api-db-contracts.md)). The current startup preflight's required-migration list now ends at 040 and requires its checksum (`server/persistence/postgresStartupPreflight.ts`). The migration-files contract test pins the up and down checksums. Migrations 001–039 are unchanged.
@@ -562,7 +639,7 @@ Monitoring/alerting/SLOs; **security hardening** — webhook signature verificat
 
   No migration file was applied to a hosted database and no application was deployed; C1–C3 above are the only hosted changes.
 - **Outstanding decisions.**
-  - **B1** (RLS on the ledger) is pre-existing and stays open. The hosted ledger already has RLS enabled and no policy, so a future runtime login without BYPASSRLS would read none of the ledger rows (in a local-mirror dry run, a runtime-style login read 0 of 4) and the startup preflight would refuse to start. It needs a decision before any runtime is pointed at hosted DEV. Hosted DEV has no runtime login yet.
+  - **B1** (RLS on the ledger) is pre-existing and stays open. The hosted ledger already has RLS enabled and no policy, so a future runtime login without BYPASSRLS would read none of the ledger rows (in a local-mirror dry run, a runtime-style login read 0 of 4) and the startup preflight would refuse to start. It needs a decision before any runtime is pointed at hosted DEV. Hosted DEV has no runtime login yet. *(See the 2026-12-17 reconciliation below.)*
   - The nine "RLS enabled, no policy" suggestions are retained; no policy was added.
   - The unused-index suggestions and the slow-query observations led to no index or query change.
   - Leaked-password protection stays an open decision for the DEV Auth pilot ([01](./01-current-state-inventory-and-gap-matrix.md)); it needs the Pro plan or above.
@@ -571,9 +648,43 @@ Monitoring/alerting/SLOs; **security hardening** — webhook signature verificat
 - **Next (2026-12-05).**
   - Refresh the Advisor dashboard and record what it shows.
   - Decide B1 before any runtime login or runtime is pointed at hosted DEV.
+    - *(Reconciliation 2026-12-17, POST-AUDIT-R1.)* B1 was decided and implemented in source on 2026-12-06 (`41015c5`, `e56d4e6`): row security on the ledger stays enabled and never forced, and a single runtime SELECT policy is created by G-DBROLE provisioning. "Stays open" above and "Decide B1" remain true for hosted DEV only. As recorded on 2026-12-05 (not re-observed since; POST-AUDIT-R1 made no database connection), hosted DEV has no runtime login and no runtime policy, and its ledger is 001–004. Hosted B1 verification and runtime-login provisioning are outstanding. See stage F1/B1 below.
   - Decide leaked-password protection with the DEV Auth pilot.
   - Applying 040, or any migration after 004, to hosted DEV needs its own authorization.
   - G-APPSEC still needs the 11 development-only Highs remediated or waived.
+
+**Progress — stage F1/B1 (ledger hardening; committed 2026-12-06 at `41015c5`, test-only `e56d4e6`; recorded 2026-12-17 by POST-AUDIT-R1):**
+- **Decided and implemented in source.**
+  - Row security on `public.schema_migrations` stays enabled and never forced. It is closed to PUBLIC, `anon`, `authenticated` and `service_role`.
+  - The runtime login reads the ledger only through one SELECT policy. Provisioning of that policy is G-DBROLE, never a migration ([02](./02-target-production-architecture.md) §2.1).
+  - Before it reads any row, the startup preflight requires that row-security state and that policy, and otherwise refuses.
+  - Before each migration attempt is recorded in the ledger, the executor runs the ledger's access revokes, its reach check and its row-security setup; the update that finalizes the attempt does not repeat them. The executor refuses a ledger it cannot read safely.
+- **Runtime ledger-read policy.** Established in source and exercised by disposable-environment CI (the owner's wording; in the vocabulary of §1.1: implemented in source at `41015c5`; runs below).
+- **CI.**
+  - Candidate run 47645796396 failed: the existing startup fakes did not answer the new ledger read. Test-only `e56d4e6` corrected this.
+  - Corrected candidate 47651803678 passed.
+  - `main` run 47656524702 passed.
+  - All three ran on disposable PostgreSQL 16 only.
+- **Unchanged.**
+  - Migrations 001–040 and their checksums.
+  - The exact-[005] managed plan gate.
+  - Hosted DEV: not provisioned and not advanced; ledger 001–004 as recorded 2026-12-05 (not re-observed since; POST-AUDIT-R1 made no database connection).
+- **Coverage qualifications (still open).**
+  - The PostgreSQL 17 MAINTAIN branch was not run. The exact-commit evidence is the PostgreSQL 16 CI above. No retained record shows F1/B1 run on a local disposable PostgreSQL 17, so any such earlier testing is UNVERIFIED and not counted. Hosted DEV runs PostgreSQL 17, but F1/B1 is not applied or verified there.
+  - The CI runner is a superuser, so managed-role row-security semantics are unproven.
+  - The Supabase roles in tests are placeholders, not hosted role attributes.
+  - The fixed policy name allows one runtime login per database; sharing across logins is untested.
+  - The unit fakes match SQL text.
+  - The provisioning SQL in [02](./02-target-production-architecture.md) is executed by no test.
+- **Baseline run on `2bbcd77`.** That commit is documentation only after `e56d4e6`. Run 47661040696:
+  - attempt 1 failed at IRH-11's flush precondition;
+  - attempt 2 passed after a failed-job rerun.
+  - The cause is UNCONFIRMED. Earlier IRH-11 failures and the test-only hardening are recorded in [16](./16-m7b-invoice-credit-note-decision-pack.md). A rerun green is not root-cause proof.
+- **Still open.**
+  - Hosted B1 verification.
+  - Runtime-login provisioning.
+  - G-DBROLE and G-MIGRATE (OPEN).
+- **Nothing deployed.** No managed migration. Authorized for deployment: no.
 
 ### M9 — Integrated UAT, migration rehearsal, production-readiness review, go-live package
 End-to-end UAT, a full **migration rehearsal**, a production-readiness review against the [08 gate register](./08-production-gate-and-risk-register.md), and the go-live decision package. M9 also captures **payment provider certification / commercial readiness, PCI classification confirmation, and store-owner acceptance** (G-PCI), **DSAR production evidence + policy/legal-owner sign-off** (G-PRIVACY), and the **G-HIST disposition**: if the M8 investigation found no evidence able to reconstruct the historical exposure window, M9 records an explicit **owner risk acknowledgement** (exposure window existed; current state showed no privileged mismatch; Firestore `auditEvents` empty; historical non-exploitation unprovable; fail-closed rules active; compensating controls + future monitoring established). Go-live authorization is requested **after** M9, separately.
