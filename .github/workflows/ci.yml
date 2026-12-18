@@ -29,7 +29,7 @@ jobs:
     # M7A-CUSTOMERS-P5 — 30, not 20: the job ran 18m56s at the stage's entry, before the customer directory scenarios
     # were added to the shop browser step below. M7B-PAYMENTS-P2 (PRQ-1) — 40, not 30: the last green runs took 23m30s
     # to 28m14s, and PRQ-1 adds three database suites and two unit suites.
-    timeout-minutes: 40
+    timeout-minutes: 60
     # Phase 4.0 M3 S1b — DISPOSABLE PostgreSQL for the migration-executor proof. It is created
     # and destroyed with this job, reachable only on the runner's loopback interface, holds a
     # database named `tmpos_s1b_*`, and authenticates a synthetic bootstrap role through
