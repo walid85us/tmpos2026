@@ -128,12 +128,12 @@ function sealedWord(body) {
     return null;
   }
 }
-/** The request id and note of the last reply a message was built for: the failing assertion's own (read by reportFailedRequest). */
-let noted = null;
+/** The request id and note of every reply of the running case a message was built for (reset by withEntry; read by reportFailedRequest). */
+let noted = [];
 const replyNote = (reply) => {
   const word = sealedWord(reply.body);
   const note = `status ${reply.status}${word === null ? '' : ` ${word}`}`;
-  noted = { requestId: reply.headers?.['x-request-id'], note };
+  noted.push({ requestId: reply.headers?.['x-request-id'], note });
   return note;
 };
 
@@ -192,13 +192,30 @@ function requestLinesOf(lines, requestId) {
   return lines.map((l) => { try { return JSON.parse(l); } catch { return null; } })
     .filter((r) => r !== null && typeof r === 'object' && r.event === 'request' && r.requestId === requestId);
 }
-/** The request id of the reply the failing assertion named, only when its message carries that reply's note. */
-function correlatedRequestIdOf(named, err) {
+/** correlatedRequestIdOf's answer when the failing message names two or more recorded requests. */
+const AMBIGUOUS = Symbol('ambiguous correlation');
+/** Does `message` carry `note` whole — not as the start of a longer note ('status 503' inside 'status 503 service_unavailable')? */
+function carriesNote(message, note) {
+  for (let i = message.indexOf(note); i !== -1; i = message.indexOf(note, i + 1)) {
+    if (!/^ ?[a-z0-9_]/.test(message.slice(i + note.length))) return true;
+  }
+  return false;
+}
+/**
+ * The request id of the ONE recorded reply the failing message names: by the request id itself when the message carries a recorded
+ * one, else by the reply's note. Two or more distinct requests → AMBIGUOUS, none → undefined; it never picks one of several.
+ */
+function correlatedRequestIdOf(replies, err) {
   const message = typeof err?.message === 'string' ? err.message : '';
-  return named !== null && typeof named?.note === 'string' && message.includes(named.note) ? named.requestId : undefined;
+  const recorded = Array.isArray(replies) ? replies.filter((r) => r !== null && typeof r === 'object') : [];
+  const byId = recorded.filter((r) => typeof r.requestId === 'string' && UUID_RE.test(r.requestId) && message.includes(r.requestId));
+  const matched = byId.length > 0 ? byId : recorded.filter((r) => typeof r.note === 'string' && r.note !== '' && carriesNote(message, r.note));
+  const ids = new Set(matched.map((r) => r.requestId));
+  return ids.size === 1 ? [...ids][0] : ids.size > 1 ? AMBIGUOUS : undefined;
 }
 /** The one diagnostic line: four allowlisted fields of the correlated request's log line, or a fixed fallback. */
 function failureDiagnosticOf(lines, requestId) {
+  if (requestId === AMBIGUOUS) return 'ICH failure diagnostic: correlation=ambiguous';
   if (typeof requestId !== 'string' || !UUID_RE.test(requestId)) return 'ICH failure diagnostic: no correlated request';
   const found = requestLinesOf(lines, requestId);
   if (found.length !== 1) return `ICH failure diagnostic: event=request requestId=${requestId} log=${found.length === 0 ? 'missing' : 'ambiguous'}`;
@@ -208,9 +225,9 @@ function failureDiagnosticOf(lines, requestId) {
   return `ICH failure diagnostic: event=request requestId=${requestId} status=${safeStatus} reason=${safeReason}`;
 }
 /** Print the diagnostic to stderr; never throws, so the case's own failure is what the runner reports. */
-async function reportFailedRequest(lines, named, err) {
+async function reportFailedRequest(lines, replies, err) {
   try {
-    const requestId = correlatedRequestIdOf(named, err);
+    const requestId = correlatedRequestIdOf(replies, err);
     // The entry writes the line on 'finish'; give it up to 1 s to land before reading.
     if (typeof requestId === 'string' && UUID_RE.test(requestId)) {
       for (const until = Date.now() + 1_000; requestLinesOf(lines, requestId).length === 0 && Date.now() < until;) await delay(10);
@@ -221,47 +238,6 @@ async function reportFailedRequest(lines, named, err) {
   }
 }
 
-test('ICH-DIAG (RF-1, test harness only): a failed case prints ONE line for the request its failing assertion named — the event, the request id, the status and a known reason word, nothing else of the line; an unknown or absent reason, an unnamed or malformed request id and a missing or repeated line each fall back to a fixed word', async (t) => {
-  const [A, B, C] = [randomUUID(), randomUUID(), randomUUID()];
-  // A stand-in for a session key, cookie, CSRF token, proof, DSN, SQL parameter, body or raw error: it must never be printed.
-  const SECRET = `secret-${randomUUID()}`;
-  const smuggled = { cookie: SECRET, sessionKey: SECRET, authorization: `Bearer ${SECRET}`, body: SECRET, message: SECRET, dsn: SECRET, params: [SECRET] };
-  const lines = [
-    'not json', 'null', '7',
-    JSON.stringify({ event: 'credit_note_write', requestId: A, status: 201, reason: 'committed', ...smuggled }),
-    JSON.stringify({ event: 'request', requestId: A, method: 'POST', route: '/api/v1/stores/:id', status: 503, durationMs: 12, reason: 'transaction_unavailable', ...smuggled }),
-    JSON.stringify({ event: 'request', requestId: B, status: 201 }),
-    JSON.stringify({ event: 'request', requestId: C, status: '503', reason: `transaction_unavailable ${SECRET}` }),
-    JSON.stringify({ event: 'request', requestId: C, status: 503, reason: SECRET }),
-  ];
-  const D = 'ICH failure diagnostic:';
-  assert.equal(failureDiagnosticOf(lines, A), `${D} event=request requestId=${A} status=503 reason=transaction_unavailable`, 'the named request alone');
-  assert.equal(failureDiagnosticOf(lines, B), `${D} event=request requestId=${B} status=201 reason=none`, 'no reason');
-  assert.equal(failureDiagnosticOf([lines[6]], C), `${D} event=request requestId=${C} status=invalid reason=unclassified`, 'a bad status, an unknown reason');
-  assert.equal(failureDiagnosticOf(lines, C), `${D} event=request requestId=${C} log=ambiguous`, 'two lines for one id');
-  const missing = randomUUID();
-  assert.equal(failureDiagnosticOf(lines, missing), `${D} event=request requestId=${missing} log=missing`);
-  for (const bad of [undefined, null, 7, SECRET, A.toUpperCase(), `${A}\n${SECRET}`]) {
-    assert.equal(failureDiagnosticOf(lines, bad), `${D} no correlated request`, `request id ${typeof bad}`);
-  }
-  // Correlation: only the reply whose note the failing message carries.
-  const named = { requestId: A, note: 'status 503 service_unavailable' };
-  assert.equal(correlatedRequestIdOf(named, new Error('register: status 503 service_unavailable')), A);
-  for (const [label, n, e] of [['another message', named, new Error('exactly one audit row')], ['no reply named', null, new Error('status 503')],
-    ['no error', named, undefined], ['a non-string message', named, { message: 503 }]]) {
-    assert.equal(correlatedRequestIdOf(n, e), undefined, label);
-  }
-  // End to end: one stderr line, nothing secret, and never a throw (a broken log included).
-  const written = [];
-  t.mock.method(process.stderr, 'write', (chunk) => { written.push(String(chunk)); return true; });
-  await reportFailedRequest(lines, named, new Error('register: status 503 service_unavailable'));
-  await reportFailedRequest(null, named, new Error('register: status 503 service_unavailable'));
-  t.mock.restoreAll();
-  assert.deepEqual(written, [`${D} event=request requestId=${A} status=503 reason=transaction_unavailable\n`]);
-  for (const out of [...written, ...lines.slice(3).map((_, i) => failureDiagnosticOf(lines.slice(3 + i, 4 + i), [A, A, B, C, C][i]))]) {
-    assert.ok(!out.includes(SECRET) && !out.includes('Bearer') && !out.includes('/api/'), 'no smuggled field, value or route reaches the output');
-  }
-});
 // --- end RF-1 failure diagnostics -------------------------------------------------------------------------------------------
 function parseBody(reply, label) {
   try {
@@ -695,7 +671,7 @@ const databaseClient = () => createSupervisedPgClient(testDriver(TARGET), driver
 });
 
 async function withEntry(fn, { env = {} } = {}) {
-  noted = null;
+  noted = [];
   const lines = [];
   const codes = [];
   const proc = new EventEmitter();
@@ -948,6 +924,70 @@ async function paid(ctx, s, w, invoice, amountCents, label) {
   return p;
 }
 const voidBody = (w) => ({ expectedTenant: w.T, reasonCode: 'wrong_seller_details' });
+
+// --- RF-1 diagnostic self-check (test harness only) -------------------------------------------------------------------------
+// Declared after the top-level setup: on Node 20 a root test declared before that await runs during it, and the root after hook
+// (teardown) runs as soon as that test ends, tearing the suite down under its own setup (CI run 50192902216).
+test('ICH-DIAG (RF-1, test harness only): a failed case prints ONE line for the request its failing assertion named — the event, the request id, the status and a known reason word, nothing else of the line; an unknown or absent reason, an unnamed or malformed request id and a missing or repeated line each fall back to a fixed word; two requests the failing message names alike are reported ambiguous, never one of them by guess', async (t) => {
+  const [A, B, C] = [randomUUID(), randomUUID(), randomUUID()];
+  // A stand-in for a session key, cookie, CSRF token, proof, DSN, SQL parameter, body or raw error: it must never be printed.
+  const SECRET = `secret-${randomUUID()}`;
+  const smuggled = { cookie: SECRET, sessionKey: SECRET, authorization: `Bearer ${SECRET}`, body: SECRET, message: SECRET, dsn: SECRET, params: [SECRET] };
+  const lines = [
+    'not json', 'null', '7',
+    JSON.stringify({ event: 'credit_note_write', requestId: A, status: 201, reason: 'committed', ...smuggled }),
+    JSON.stringify({ event: 'request', requestId: A, method: 'POST', route: '/api/v1/stores/:id', status: 503, durationMs: 12, reason: 'transaction_unavailable', ...smuggled }),
+    JSON.stringify({ event: 'request', requestId: B, status: 201 }),
+    JSON.stringify({ event: 'request', requestId: C, status: '503', reason: `transaction_unavailable ${SECRET}` }),
+    JSON.stringify({ event: 'request', requestId: C, status: 503, reason: SECRET }),
+  ];
+  const D = 'ICH failure diagnostic:';
+  assert.equal(failureDiagnosticOf(lines, A), `${D} event=request requestId=${A} status=503 reason=transaction_unavailable`, 'the named request alone');
+  assert.equal(failureDiagnosticOf(lines, B), `${D} event=request requestId=${B} status=201 reason=none`, 'no reason');
+  assert.equal(failureDiagnosticOf([lines[6]], C), `${D} event=request requestId=${C} status=invalid reason=unclassified`, 'a bad status, an unknown reason');
+  assert.equal(failureDiagnosticOf(lines, C), `${D} event=request requestId=${C} log=ambiguous`, 'two lines for one id');
+  const missing = randomUUID();
+  assert.equal(failureDiagnosticOf(lines, missing), `${D} event=request requestId=${missing} log=missing`);
+  for (const bad of [undefined, null, 7, SECRET, A.toUpperCase(), `${A}\n${SECRET}`]) {
+    assert.equal(failureDiagnosticOf(lines, bad), `${D} no correlated request`, `request id ${typeof bad}`);
+  }
+  // Correlation: only the reply whose note the failing message carries.
+  const named = [{ requestId: A, note: 'status 503 service_unavailable' }];
+  assert.equal(correlatedRequestIdOf(named, new Error('register: status 503 service_unavailable')), A);
+  for (const [label, n, e] of [['another message', named, new Error('exactly one audit row')], ['no reply named', null, new Error('status 503')],
+    ['no error', named, undefined], ['a non-string message', named, { message: 503 }]]) {
+    assert.equal(correlatedRequestIdOf(n, e), undefined, label);
+  }
+  // Two replies with the same note (review finding 6), recorded by replyNote itself: neither is picked and the line says so, unless
+  // the failing message carries one's request id; one reply noted twice is one request; a shorter note is not the longer one.
+  const sealed503 = (id) => ({ status: 503, body: JSON.stringify({ error: 'service_unavailable', requestId: id }), headers: { 'x-request-id': id } });
+  noted = [];
+  const failing = new Error(`register: ${replyNote(sealed503(A))}`);
+  replyNote(sealed503(B));
+  const twins = noted;
+  noted = [];
+  assert.deepEqual(twins, [{ requestId: A, note: 'status 503 service_unavailable' }, { requestId: B, note: 'status 503 service_unavailable' }]);
+  assert.equal(correlatedRequestIdOf(twins, failing), AMBIGUOUS, 'two requests, one note: no guess');
+  assert.equal(failureDiagnosticOf(lines, AMBIGUOUS), `${D} correlation=ambiguous`);
+  assert.equal(correlatedRequestIdOf([twins[0], twins[0]], failing), A, 'one request noted twice');
+  assert.equal(correlatedRequestIdOf(twins, new Error(`register ${B}: status 503 service_unavailable`)), B, 'the request id the message carries');
+  assert.equal(correlatedRequestIdOf(twins, new Error(`${A} then ${B}`)), AMBIGUOUS, 'two request ids');
+  assert.equal(correlatedRequestIdOf([{ requestId: C, note: 'status 503' }, twins[0]], failing), A, 'a shorter note is not a match');
+  assert.equal(correlatedRequestIdOf([{ requestId: C, note: 'status 503' }], new Error('a: status 503 (expected sealed x)')), C, 'a whole note before " ("');
+  assert.equal(correlatedRequestIdOf([{ note: twins[0].note }, twins[0]], failing), AMBIGUOUS, 'a twin without a request id still counts');
+  // End to end: one stderr line, nothing secret, and never a throw (a broken log included).
+  const written = [];
+  t.mock.method(process.stderr, 'write', (chunk) => { written.push(String(chunk)); return true; });
+  await reportFailedRequest(lines, named, new Error('register: status 503 service_unavailable'));
+  await reportFailedRequest(null, named, new Error('register: status 503 service_unavailable'));
+  await reportFailedRequest(lines, twins, failing);
+  t.mock.restoreAll();
+  assert.deepEqual(written, [`${D} event=request requestId=${A} status=503 reason=transaction_unavailable\n`, `${D} correlation=ambiguous\n`]);
+  for (const out of [...written, ...lines.slice(3).map((_, i) => failureDiagnosticOf(lines.slice(3 + i, 4 + i), [A, A, B, C, C][i]))]) {
+    assert.ok(!out.includes(SECRET) && !out.includes('Bearer') && !out.includes('/api/'), 'no smuggled field, value or route reaches the output');
+  }
+});
+// --- end RF-1 diagnostic self-check ----------------------------------------------------------------------------------------
 
 // ===========================================================================
 // ICH-00: the shipping table
