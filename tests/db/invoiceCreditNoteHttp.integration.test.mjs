@@ -128,7 +128,141 @@ function sealedWord(body) {
     return null;
   }
 }
-const replyNote = (reply) => { const word = sealedWord(reply.body); return `status ${reply.status}${word === null ? '' : ` ${word}`}`; };
+/** The request id and note of the last reply a message was built for: the failing assertion's own (read by reportFailedRequest). */
+let noted = null;
+const replyNote = (reply) => {
+  const word = sealedWord(reply.body);
+  const note = `status ${reply.status}${word === null ? '' : ` ${word}`}`;
+  noted = { requestId: reply.headers?.['x-request-id'], note };
+  return note;
+};
+
+// --- RF-1 failure diagnostics (test harness only) ----------------------------------------------------------------------------
+// A failed case prints ONE line for the request its failing assertion named: the event, the request id (a UUID the entry
+// generated), the status and the reason, when it is a word of DIAG_REASONS (else 'unclassified'; absent 'none'). Nothing else of
+// the log line, the reply or the error is printed, and the case's own failure is rethrown unchanged.
+const DIAG_REASONS = new Set([
+  // the command kernel (commandTransaction.ts commitCommand), the idempotency store (idempotency.ts) and the operation (app.ts)
+  'transaction_unavailable', 'transaction_timeout', 'transaction_outcome_invalid', 'transaction_lease_lost', 'transaction_conflict',
+  'transaction_precondition_failed', 'transaction_not_found', 'transaction_invalid_state', 'transaction_already_issued',
+  'transaction_amount_exceeds_remaining', 'transaction_unchanged',
+  'idempotency_in_progress', 'idempotency_conflict', 'idempotency_lease_lost', 'idempotency_unavailable', 'idempotency_timeout',
+  'idempotency_outcome_invalid', 'idempotency_key_missing', 'idempotency_key_duplicated', 'idempotency_key_invalid',
+  'idempotent_operation_timeout', 'idempotent_operation_failed', 'idempotent_outcome_invalid',
+  // the session, its admission and the access chain (sessions.ts, access.ts, rateLimit.ts, app.ts)
+  'session_missing', 'session_cookie_duplicate', 'session_cookie_malformed', 'session_unknown', 'session_record_invalid',
+  'session_wrong_audience', 'session_expired', 'session_idle_expired', 'session_admission_denied', 'session_admission_denied_unrevoked',
+  'session_version_mismatch', 'session_version_mismatch_unrevoked', 'session_unavailable', 'session_timeout', 'session_ended',
+  'session_refresh_failed', 'admission_unavailable', 'admission_timeout', 'authn_unavailable', 'authn_timeout', 'authz_denied',
+  'authz_unavailable', 'authz_timeout', 'authz_context_missing', 'rate_limited', 'rate_limit_unavailable', 'rate_limit_timeout',
+  'rate_limit_outcome_invalid', 'recent_auth_required', 'step_up_required', 'csrf_token_missing', 'csrf_token_invalid',
+  'csrf_session_missing', 'csrf_session_invalid', 'csrf_unavailable',
+  // the credit-note routes (invoiceCreditNotes.ts) and their write setting (app.ts)
+  'credit_note_writes_disabled', 'invoice_credit_note_proof_unavailable', 'invoice_credit_note_proof_timeout',
+  'invoice_credit_note_proof_answer_invalid', 'invoice_credit_note_attempts_unavailable', 'invoice_credit_note_attempts_timeout',
+  'invoice_credit_note_attempts_answer_invalid', 'invoice_credit_notes_unavailable', 'invoice_credit_notes_timeout',
+  'invoice_credit_notes_answer_invalid',
+  // every literal refusal word of the routes this suite calls (app.ts and the invoice, payment, credit-note and settings routes)
+  'host_not_served', 'expect_unsupported', 'command_target_invalid', 'body_trailers_unsupported', 'body_malformed',
+  'body_required', 'command_plan_failed', 'command_request_invalid', 'command_plan_invalid', 'internal_error',
+  'idempotency_replayed', 'request_header_fields_too_large', 'invoice_credit_note_proof_query_invalid',
+  'issued_invoice_id_invalid', 'invoice_credit_note_proof_denied', 'invoice_credit_note_registration_not_found',
+  'invoice_credit_note_attempts_query_invalid', 'invoice_credit_note_attempts_denied',
+  'invoice_credit_note_attempts_cursor_unknown', 'invoice_credit_notes_query_invalid', 'invoice_credit_notes_denied',
+  'invoice_credit_notes_not_found', 'invoice_credit_notes_cursor_unknown', 'store_credit_activity_query_invalid',
+  'store_credit_activity_denied', 'store_credit_activity_cursor_unknown', 'store_credit_activity_answer_invalid',
+  'invoice_payments_query_invalid', 'invoice_payments_denied', 'invoice_payments_not_found', 'invoice_payments_cursor_unknown',
+  'invoice_payments_answer_invalid', 'invoice_payment_registration_proof_query_invalid',
+  'invoice_payment_registration_proof_denied', 'invoice_payment_registration_not_found',
+  'invoice_payment_registration_proof_answer_invalid', 'invoice_payment_attempts_query_invalid',
+  'invoice_payment_attempts_denied', 'invoice_payment_attempts_cursor_unknown', 'invoice_payment_attempts_answer_invalid',
+  'invoice_issue_eligibility_query_invalid', 'invoice_draft_id_invalid', 'invoice_issue_preview_query_invalid',
+  'invoice_issue_preview_denied', 'invoice_issue_preview_not_found', 'invoice_issue_preview_version_exhausted',
+  'invoice_issue_preview_not_configured', 'invoice_issue_preview_amount_out_of_range', 'invoice_issue_preview_answer_invalid',
+  'issued_invoice_list_query_invalid', 'issued_invoice_list_denied', 'issued_invoice_cursor_unknown',
+  'issued_invoice_list_answer_invalid', 'issued_invoice_query_invalid', 'issued_invoice_denied', 'issued_invoice_not_found',
+  'issued_invoice_answer_invalid', 'invoice_draft_list_query_invalid', 'invoice_draft_list_denied',
+  'invoice_draft_cursor_unknown', 'invoice_draft_list_answer_invalid', 'invoice_draft_query_invalid', 'invoice_draft_denied',
+  'invoice_draft_not_found', 'invoice_draft_answer_invalid', 'invoice_draft_eligibility_query_invalid',
+  'invoice_void_eligibility_query_invalid', 'issuing_settings_query_invalid', 'issuing_settings_store_invalid',
+  'issuing_settings_denied', 'issuing_settings_store_not_found', 'issuing_settings_answer_invalid',
+]);
+/** The entry's request log lines of one request id (ctx.reason's lookup). */
+function requestLinesOf(lines, requestId) {
+  return lines.map((l) => { try { return JSON.parse(l); } catch { return null; } })
+    .filter((r) => r !== null && typeof r === 'object' && r.event === 'request' && r.requestId === requestId);
+}
+/** The request id of the reply the failing assertion named, only when its message carries that reply's note. */
+function correlatedRequestIdOf(named, err) {
+  const message = typeof err?.message === 'string' ? err.message : '';
+  return named !== null && typeof named?.note === 'string' && message.includes(named.note) ? named.requestId : undefined;
+}
+/** The one diagnostic line: four allowlisted fields of the correlated request's log line, or a fixed fallback. */
+function failureDiagnosticOf(lines, requestId) {
+  if (typeof requestId !== 'string' || !UUID_RE.test(requestId)) return 'ICH failure diagnostic: no correlated request';
+  const found = requestLinesOf(lines, requestId);
+  if (found.length !== 1) return `ICH failure diagnostic: event=request requestId=${requestId} log=${found.length === 0 ? 'missing' : 'ambiguous'}`;
+  const { status, reason } = found[0];
+  const safeStatus = Number.isInteger(status) && status >= 0 && status <= 599 ? status : 'invalid';
+  const safeReason = reason === undefined ? 'none' : typeof reason === 'string' && DIAG_REASONS.has(reason) ? reason : 'unclassified';
+  return `ICH failure diagnostic: event=request requestId=${requestId} status=${safeStatus} reason=${safeReason}`;
+}
+/** Print the diagnostic to stderr; never throws, so the case's own failure is what the runner reports. */
+async function reportFailedRequest(lines, named, err) {
+  try {
+    const requestId = correlatedRequestIdOf(named, err);
+    // The entry writes the line on 'finish'; give it up to 1 s to land before reading.
+    if (typeof requestId === 'string' && UUID_RE.test(requestId)) {
+      for (const until = Date.now() + 1_000; requestLinesOf(lines, requestId).length === 0 && Date.now() < until;) await delay(10);
+    }
+    process.stderr.write(`${failureDiagnosticOf(lines, requestId)}\n`);
+  } catch {
+    // A diagnostic never replaces or masks the case's failure.
+  }
+}
+
+test('ICH-DIAG (RF-1, test harness only): a failed case prints ONE line for the request its failing assertion named — the event, the request id, the status and a known reason word, nothing else of the line; an unknown or absent reason, an unnamed or malformed request id and a missing or repeated line each fall back to a fixed word', async (t) => {
+  const [A, B, C] = [randomUUID(), randomUUID(), randomUUID()];
+  // A stand-in for a session key, cookie, CSRF token, proof, DSN, SQL parameter, body or raw error: it must never be printed.
+  const SECRET = `secret-${randomUUID()}`;
+  const smuggled = { cookie: SECRET, sessionKey: SECRET, authorization: `Bearer ${SECRET}`, body: SECRET, message: SECRET, dsn: SECRET, params: [SECRET] };
+  const lines = [
+    'not json', 'null', '7',
+    JSON.stringify({ event: 'credit_note_write', requestId: A, status: 201, reason: 'committed', ...smuggled }),
+    JSON.stringify({ event: 'request', requestId: A, method: 'POST', route: '/api/v1/stores/:id', status: 503, durationMs: 12, reason: 'transaction_unavailable', ...smuggled }),
+    JSON.stringify({ event: 'request', requestId: B, status: 201 }),
+    JSON.stringify({ event: 'request', requestId: C, status: '503', reason: `transaction_unavailable ${SECRET}` }),
+    JSON.stringify({ event: 'request', requestId: C, status: 503, reason: SECRET }),
+  ];
+  const D = 'ICH failure diagnostic:';
+  assert.equal(failureDiagnosticOf(lines, A), `${D} event=request requestId=${A} status=503 reason=transaction_unavailable`, 'the named request alone');
+  assert.equal(failureDiagnosticOf(lines, B), `${D} event=request requestId=${B} status=201 reason=none`, 'no reason');
+  assert.equal(failureDiagnosticOf([lines[6]], C), `${D} event=request requestId=${C} status=invalid reason=unclassified`, 'a bad status, an unknown reason');
+  assert.equal(failureDiagnosticOf(lines, C), `${D} event=request requestId=${C} log=ambiguous`, 'two lines for one id');
+  const missing = randomUUID();
+  assert.equal(failureDiagnosticOf(lines, missing), `${D} event=request requestId=${missing} log=missing`);
+  for (const bad of [undefined, null, 7, SECRET, A.toUpperCase(), `${A}\n${SECRET}`]) {
+    assert.equal(failureDiagnosticOf(lines, bad), `${D} no correlated request`, `request id ${typeof bad}`);
+  }
+  // Correlation: only the reply whose note the failing message carries.
+  const named = { requestId: A, note: 'status 503 service_unavailable' };
+  assert.equal(correlatedRequestIdOf(named, new Error('register: status 503 service_unavailable')), A);
+  for (const [label, n, e] of [['another message', named, new Error('exactly one audit row')], ['no reply named', null, new Error('status 503')],
+    ['no error', named, undefined], ['a non-string message', named, { message: 503 }]]) {
+    assert.equal(correlatedRequestIdOf(n, e), undefined, label);
+  }
+  // End to end: one stderr line, nothing secret, and never a throw (a broken log included).
+  const written = [];
+  t.mock.method(process.stderr, 'write', (chunk) => { written.push(String(chunk)); return true; });
+  await reportFailedRequest(lines, named, new Error('register: status 503 service_unavailable'));
+  await reportFailedRequest(null, named, new Error('register: status 503 service_unavailable'));
+  t.mock.restoreAll();
+  assert.deepEqual(written, [`${D} event=request requestId=${A} status=503 reason=transaction_unavailable\n`]);
+  for (const out of [...written, ...lines.slice(3).map((_, i) => failureDiagnosticOf(lines.slice(3 + i, 4 + i), [A, A, B, C, C][i]))]) {
+    assert.ok(!out.includes(SECRET) && !out.includes('Bearer') && !out.includes('/api/'), 'no smuggled field, value or route reaches the output');
+  }
+});
+// --- end RF-1 failure diagnostics -------------------------------------------------------------------------------------------
 function parseBody(reply, label) {
   try {
     return JSON.parse(reply.body);
@@ -561,6 +695,7 @@ const databaseClient = () => createSupervisedPgClient(testDriver(TARGET), driver
 });
 
 async function withEntry(fn, { env = {} } = {}) {
+  noted = null;
   const lines = [];
   const codes = [];
   const proc = new EventEmitter();
@@ -613,8 +748,7 @@ async function withEntry(fn, { env = {} } = {}) {
     payments: (s, w, invoice) => ctx.read(s, `${inv(w, invoice)}/payments`),
     voidInvoice: (s, w, invoice, body, key = randomUUID()) => unsafe(s, `${inv(w, invoice)}/void`, body, key),
     reason: (reply) => {
-      const found = lines.map((l) => { try { return JSON.parse(l); } catch { return {}; } })
-        .filter((r) => r.event === 'request' && r.requestId === reply.headers['x-request-id']);
+      const found = requestLinesOf(lines, reply.headers['x-request-id']);
       assert.equal(found.length, 1, 'exactly one log line for the request');
       return found[0].reason ?? '-';
     },
@@ -624,6 +758,7 @@ async function withEntry(fn, { env = {} } = {}) {
     return await fn(ctx);
   } catch (err) {
     failed = true;
+    await reportFailedRequest(lines, noted, err);
     throw sealDbError('ICH case', err);
   } finally {
     if (codes.length === 0) {

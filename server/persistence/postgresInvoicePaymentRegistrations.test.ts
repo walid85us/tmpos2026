@@ -210,8 +210,10 @@ test('IPG-03 the proof read: one statement under the drafts\' read bounds bindin
 
 // --- the proof's durability retry (O1) -----------------------------------------------------------------------------------
 
-/** A kernel that records, per transaction, whether its body resolved (COMMIT) or threw (ROLLBACK), and each statement's wait. */
-function committing(answers: Array<unknown[] | Error>, holdMs = 0, queueMs = 0) {
+/** A kernel that records, per transaction, whether its body resolved (COMMIT) or threw (ROLLBACK), and each statement's wait.
+ * Its queue and hold pass through `elapse` (IPG-06's mock clock); without one they fail rather than wait on the wall clock. */
+function committing(answers: Array<unknown[] | Error>, holdMs = 0, queueMs = 0,
+  elapse: (ms: number) => Promise<void> = async () => { throw new Error('no test clock'); }) {
   const outcomes: string[] = [];
   const waits: unknown[] = [];
   const begunAfterEnd: boolean[] = [];
@@ -220,7 +222,7 @@ function committing(answers: Array<unknown[] | Error>, holdMs = 0, queueMs = 0) 
   const client: SupervisedPgClient = Object.freeze({
     transaction: async <R>(_signal: AbortSignal, _b: TransactionBounds, work: (scope: PgTransactionScope) => Promise<R>): Promise<R> => {
       // queueMs: the pool's queue before the connection is held and BEGIN has run (the body is invoked only after it).
-      if (queueMs > 0) await new Promise((resolve) => setTimeout(resolve, queueMs));
+      if (queueMs > 0) await elapse(queueMs);
       begunAfterEnd.push(!open);
       open = true;
       const mine: string[] = [];
@@ -228,7 +230,7 @@ function committing(answers: Array<unknown[] | Error>, holdMs = 0, queueMs = 0) 
       const sql = (async (strings: TemplateStringsArray, ...values: unknown[]) => {
         mine.push(strings.join('$').replace(/\s+/g, ' ').trim());
         waits.push(values[5]);
-        if (holdMs > 0) await new Promise((resolve) => setTimeout(resolve, holdMs));
+        if (holdMs > 0) await elapse(holdMs);
         const next = answers.shift();
         if (next === undefined) throw new Error('no more answers');
         if (next instanceof Error) throw next;
@@ -253,7 +255,17 @@ const notDurable = () => [{ ...Object.fromEntries(PROOF_COLS.map((c) => [c, null
 const refusal = (word: string) => [{ ...Object.fromEntries(PROOF_COLS.map((c) => [c, null])), o_outcome: word }];
 const PROOF_ANSWER = { outcome: 'proof', registrationId: REGISTRATION, invoiceId: INVOICE, attemptId: ATTEMPT, proof: PROOF };
 
-test('IPG-06 (O1) the proof\'s durability retry: not_durable is RETURNED so its transaction COMMITS, then ONE fresh transaction asks again; a second not_durable (or too little time) is one bounded throw after exactly two committed transactions; a raise is never retried; each wait clamped to the remaining deadline', async () => {
+test('IPG-06 (O1) the proof\'s durability retry: not_durable is RETURNED so its transaction COMMITS, then ONE fresh transaction asks again; a second not_durable (or too little time) is one bounded throw after exactly two committed transactions; a raise is never retried; each wait clamped to the remaining deadline', async (t) => {
+  // One test-scoped mock clock for Date and setTimeout (node:test restores both when this test ends). The fake's queue and hold
+  // advance it by exactly their milliseconds, so every wait the port derives from Date.now() is exact, whatever the runner's load.
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  t.after(() => t.mock.timers.reset());
+  const elapse = (ms: number): Promise<void> => {
+    const slept = new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+    t.mock.timers.tick(ms);
+    return slept;
+  };
+  assert.equal(Date.now(), 0, 'the mock clock is in force');
   // not_durable -> commit -> a second transaction (begun after the first ended) issues.
   const a = committing([notDurable(), [proofRow()]]);
   assert.deepEqual(await createPostgresInvoicePaymentRegistrations({ client: a.client }).proof(STORE_SCOPE, KEY, INVOICE, REGISTRATION, live(), 3000), PROOF_ANSWER);
@@ -290,31 +302,36 @@ test('IPG-06 (O1) the proof\'s durability retry: not_durable is RETURNED so its 
   assert.deepEqual(e.outcomes, ['commit', 'rollback']);
 
   // A small deadline: the wait is clamped to it (less the reserve), and no time is left for a second attempt.
-  const f = committing([notDurable(), [proofRow()]], 200);
+  const f = committing([notDurable(), [proofRow()]], 200, 0, elapse);
   const started = Date.now();
   await assert.rejects(async () => createPostgresInvoicePaymentRegistrations({ client: f.client }).proof(STORE_SCOPE, KEY, INVOICE, REGISTRATION, live(), 400),
     (err: Error) => err.message === 'invoice payment registration proof not yet durable');
   assert.deepEqual(f.outcomes, ['commit'], 'one attempt only');
-  assert.ok(typeof f.waits[0] === 'number' && f.waits[0] <= 150 && f.waits[0] >= 100, `the wait clamped to 400 - 250 ms: ${String(f.waits[0])}`);
-  assert.ok(Date.now() - started < 400, 'settled within the deadline');
+  assert.equal(f.waits[0], 150, 'the wait clamped to 400 - 250 ms');
+  assert.equal(Date.now() - started, 200, 'settled after its one 200 ms hold, within the 400 ms deadline');
   // A deadline at or below the reserve still asks once, with no wait (the strict comparison alone).
   const g = committing([notDurable(), [proofRow()]]);
   await assert.rejects(async () => createPostgresInvoicePaymentRegistrations({ client: g.client }).proof(STORE_SCOPE, KEY, INVOICE, REGISTRATION, live(), 200), /not yet durable/);
   assert.deepEqual([g.outcomes, g.waits], [['commit'], [0]]);
-  // The second attempt's wait is the remaining budget less the reserve when that is below 1000 ms.
-  const h = committing([notDurable(), [proofRow()]], 200);
+  // The reserve is a strict bound: exactly 250 ms left after the first attempt is no second one; 251 ms is a second, waiting 1 ms.
+  const r0 = committing([notDurable(), [proofRow()]]);
+  await assert.rejects(async () => createPostgresInvoicePaymentRegistrations({ client: r0.client }).proof(STORE_SCOPE, KEY, INVOICE, REGISTRATION, live(), 250), /not yet durable/);
+  assert.deepEqual([r0.outcomes, r0.waits], [['commit'], [0]]);
+  const r1 = committing([notDurable(), [proofRow()]]);
+  assert.deepEqual(await createPostgresInvoicePaymentRegistrations({ client: r1.client }).proof(STORE_SCOPE, KEY, INVOICE, REGISTRATION, live(), 251), PROOF_ANSWER);
+  assert.deepEqual([r1.outcomes, r1.waits], [['commit', 'commit'], [1, 1]]);
+  // The second attempt's wait is the remaining budget less the reserve when that is below 1000 ms: 1000 - 250, then 800 - 250.
+  const h = committing([notDurable(), [proofRow()]], 200, 0, elapse);
   assert.deepEqual(await createPostgresInvoicePaymentRegistrations({ client: h.client }).proof(STORE_SCOPE, KEY, INVOICE, REGISTRATION, live(), 1000), PROOF_ANSWER);
-  assert.ok(typeof h.waits[0] === 'number' && h.waits[0] <= 750 && h.waits[0] >= 700, `first: ${String(h.waits[0])}`);
-  assert.ok(typeof h.waits[1] === 'number' && h.waits[1] <= 550 && h.waits[1] >= 480, `second clamped to what remains: ${String(h.waits[1])}`);
+  assert.deepEqual(h.waits, [750, 550], 'first 1000 - 250; second clamped to what remains after the 200 ms hold');
 
   // The wait is measured inside the transaction: time spent queueing for a pooled connection is subtracted from it.
-  const q = committing([notDurable(), [proofRow()]], 0, 300);
+  const q = committing([notDurable(), [proofRow()]], 0, 300, elapse);
   assert.deepEqual(await createPostgresInvoicePaymentRegistrations({ client: q.client }).proof(STORE_SCOPE, KEY, INVOICE, REGISTRATION, live(), 1000), PROOF_ANSWER);
   assert.deepEqual(q.outcomes, ['commit', 'commit']);
-  assert.ok(typeof q.waits[0] === 'number' && q.waits[0] <= 450 && q.waits[0] >= 380, `first less the 300 ms queue: ${String(q.waits[0])}`);
-  assert.ok(typeof q.waits[1] === 'number' && q.waits[1] <= 150 && q.waits[1] >= 60, `second less both queues: ${String(q.waits[1])}`);
+  assert.deepEqual(q.waits, [450, 150], 'first 1000 - 300 queued - 250; second 1000 - 600 queued - 250');
   // A queue that eats the budget leaves no wait (the strict comparison alone) and no second attempt.
-  const z = committing([notDurable(), [proofRow()]], 0, 300);
+  const z = committing([notDurable(), [proofRow()]], 0, 300, elapse);
   await assert.rejects(async () => createPostgresInvoicePaymentRegistrations({ client: z.client }).proof(STORE_SCOPE, KEY, INVOICE, REGISTRATION, live(), 500), /not yet durable/);
   assert.deepEqual([z.outcomes, z.waits], [['commit'], [0]]);
 
