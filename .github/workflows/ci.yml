@@ -672,38 +672,9 @@ jobs:
           done
           export PATH="$pgbin:$PATH"
           node_modules/.bin/tsx scripts/run-db-tests.mjs tests/db/paymentProofDurability.integration.test.mjs
-      # M7A-CUSTOMERS-P3-R2 — the shop's built-in Customers levels end to end in a real browser: a production build of the
-      # shop SPA in the runner's Chrome, signed in through a synthetic identity provider, reading its users doc from the
-      # Firestore emulator under the repository's rules (demo- project, no secrets), and talking same-origin to the real
-      # tenant entry over the SAME disposable service. Chrome reaches no network: CDP interception answers every request.
-      # Synthetic data and keys made at run time only. Same binding, no new service, no secret, no permission change.
-      # M7A-CUSTOMERS-P5 — the same file also drives the shop's Customer directory page (create, list, paging, detail,
-      # tenant isolation, a narrowed grant, a lost reply and a moved grant) against the same tenant entries and service.
-      # The step limit stays 12: the six directory scenarios are about 12 s of a 2m49s local run (the step took 3m07s in
-      # CI at the stage's entry), so the limit is still more than three times the run.
-      # M7B-INVOICES-P1 and -P2 — it also drives the Invoices page's Server drafts section (SDB-01..17). SDB-01..10 save,
-      # reload, list and reopen drafts; hold a lost reply and a lost request for Check again; follow store, session and user
-      # changes with late answers ignored; keep focus off the page body in real Chromium; set a browser-only custom role
-      # against the server's authority; and read the server's creation eligibility, a stale allowance across a switch
-      # included. SDB-11..15 COMMIT EDITS (PATCH): SDB-11 edits a saved draft (one version step, one edit audit, one edit
-      # event, one completion) and reads it in a reload and a second browser, SDB-12 makes the first of two editors' save a
-      # sealed 409 that needs an explicit Reapply, SDB-13 loses a PATCH's answer and replays it with Check again (still one
-      # version step), SDB-14 signs out during such an unknown outcome and SDB-15 delivers a late answer after a user
-      # switch. M7B-INVOICES-P1-R3: SDB-05's sign-out boundary is the page's own initiation of its one logout, not the runner's
-      # observation index; SDB-16 (initiation before sign-out) and SDB-17 (sign-out before initiation) hold the edit-eligibility
-      # read in each order across a user switch: nothing of A's is initiated after the logout and no late answer has any effect.
-      # So the step STORES AND EDITS DRAFTS in the shared service, leaving drafts above version 1 that 029's and
-      # 028's downs refuse: it runs after every step that rolls 028, 029, 030 or 031 back (it sits after them), and before it finishes
-      # it removes its drafts, lines and created-draft events and clears their audit subjects, then checks none is left (R8).
-      - name: Shop role levels and customer directory in a real browser against the tenant entry and disposable PostgreSQL (M7A-CUSTOMERS-P3-R2, M7A-CUSTOMERS-P5)
-        timeout-minutes: 12
-        env:
-          TM_POS_TEST_DATABASE_URL: postgres://tmpos_s1b_owner@127.0.0.1:5432/tmpos_s1b_ci
-          TM_POS_TEST_DATABASE_KIND: ci-disposable-service
-        run: |
-          export CHROMIUM_PATH="$(command -v google-chrome)"
-          npx --no-install firebase emulators:exec --only firestore --project demo-tmpos-shop \
-            'node_modules/.bin/tsx --test tests/browser/shopRoleLevels.browser.test.mjs'
+      # CI-RELIABILITY-HARDENING-R5 — the shop browser step (M7A-CUSTOMERS-P3-R2, -P5, M7B-INVOICES-P1/-P2) moved to the
+      # `browser-e2e` job below, on that job's own fresh disposable service. The ordering notes above that place a step
+      # BEFORE "the browser step" date from when the two shared this service; they no longer constrain this job's order.
       # M7B-INVOICES-P2 — editing a saved draft end to end over real loopback HTTP on two tenant entries (authority and the
       # edit eligibility, the sealed no-op and 409s, two instances ordered by lock waits, a read during a held edit, the
       # non-enumerating 404, injected faults, key reuse, both lost-COMMIT branches, revocations ordered against the commit, the
@@ -768,6 +739,101 @@ jobs:
           set -e
           if [ "$pe" -gt 1 ] || [ "$fe" -gt 1 ]; then echo "npm audit crashed (prod exit=$pe full exit=$fe)"; exit 1; fi
           AUDIT_EXIT="$pe" node scripts/check-dependency-audit.mjs audit-prod.json audit-full.json
+
+  # CI-RELIABILITY-HARDENING-R5 — the shop browser suite, moved out of `quality` so a failure, timeout or cancellation of
+  # an earlier step there can no longer skip it, and so it can be rerun on its own. Mandatory through `ci-acceptance`.
+  # It owns a FRESH disposable PostgreSQL, defined exactly as `quality`'s (same digest-pinned postgres:16-alpine image,
+  # database, synthetic trust-auth owner, loopback-only port and bounded health check) but a separate container on a
+  # separate runner, so it shares no state with `quality`. The suite needs nothing another step leaves behind: its
+  # setupDatabase() applies every migration with the trusted executor, creates its own least-privilege runtime login and
+  # installs its own run-time keys, its before() builds the SPA with vite, and its after() removes what it wrote. It runs
+  # on the same runner image as `quality` (ubuntu-24.04: google-chrome present), with the same Node, Java 21 for the
+  # Firestore emulator, lockfile gate and clean install, and the same server-log safeguard before the suite starts.
+  # No hosted database, no secret, no permission change.
+  browser-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      tmpos_s1b_postgres:
+        # postgres:16-alpine, linux/amd64 manifest, pinned by digest like every other image here.
+        image: postgres@sha256:7a396fd264a2067788b6551122b50f162bf6136312c7fc9d74381cb92c648382
+        env:
+          POSTGRES_USER: tmpos_s1b_owner
+          POSTGRES_DB: tmpos_s1b_ci
+          # No password exists to leak: the instance is disposable, lives only inside this job,
+          # and is reachable only on the runner's loopback interface. Trust auth removes the
+          # credential entirely rather than committing a secret-shaped literal and waiving it.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        # Bounded health check: the job waits for a real connection rather than a sleep.
+        options: >-
+          --health-cmd "pg_isready -U tmpos_s1b_owner -d tmpos_s1b_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+          --health-start-period 10s
+    steps:
+      # actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: { fetch-depth: 0 }
+      # actions/setup-node@v4.1.0
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af
+        with:
+          node-version: '20'
+          cache: npm
+      # actions/setup-java@v4.5.0 (Temurin 21 — firebase-tools requires Java 21+)
+      - uses: actions/setup-java@8df1039502a15bceb9433410b1a100fbe190c53b
+        with:
+          distribution: temurin
+          java-version: '21'
+      # This job installs too, so it carries the same pre-install gate (see `quality`).
+      - name: Lockfile portability (public registry only — must run before install)
+        run: npm run lockfile:check
+      - run: npm ci
+      # The same server-log safeguard as in `quality` (see the comment there), applied to this job's own service before
+      # the suite's first connection; fails closed.
+      - name: Disposable service log carries no row or parameter values (M7B-PAYMENTS-P2)
+        env:
+          SERVICE_CONTAINER: ${{ job.services.tmpos_s1b_postgres.id }}
+        run: |
+          q() { docker exec "$SERVICE_CONTAINER" psql -X -At -v ON_ERROR_STOP=1 -U tmpos_s1b_owner -d tmpos_s1b_ci -c "$1"; }
+          q "alter system set log_error_verbosity = 'terse'"
+          q "select pg_catalog.pg_reload_conf()"
+          for i in $(seq 1 50); do [ "$(q 'show log_error_verbosity')" = terse ] && exit 0; sleep 0.2; done
+          echo "::error::the disposable service did not apply log_error_verbosity = terse"; exit 1
+      # M7A-CUSTOMERS-P3-R2 — the shop's built-in Customers levels end to end in a real browser: a production build of the
+      # shop SPA in the runner's Chrome, signed in through a synthetic identity provider, reading its users doc from the
+      # Firestore emulator under the repository's rules (demo- project, no secrets), and talking same-origin to the real
+      # tenant entry over this job's disposable service. Chrome reaches no network: CDP interception answers every request.
+      # Synthetic data and keys made at run time only. Same binding as the `quality` suites, no secret, no permission change.
+      # M7A-CUSTOMERS-P5 — the same file also drives the shop's Customer directory page (create, list, paging, detail,
+      # tenant isolation, a narrowed grant, a lost reply and a moved grant) against the same tenant entries and service.
+      # The step limit stays 12: the six directory scenarios are about 12 s of a 2m49s local run (the step took 3m07s in
+      # CI at the stage's entry), so the limit is still more than three times the run.
+      # M7B-INVOICES-P1 and -P2 — it also drives the Invoices page's Server drafts section (SDB-01..17). SDB-01..10 save,
+      # reload, list and reopen drafts; hold a lost reply and a lost request for Check again; follow store, session and user
+      # changes with late answers ignored; keep focus off the page body in real Chromium; set a browser-only custom role
+      # against the server's authority; and read the server's creation eligibility, a stale allowance across a switch
+      # included. SDB-11..15 COMMIT EDITS (PATCH): SDB-11 edits a saved draft (one version step, one edit audit, one edit
+      # event, one completion) and reads it in a reload and a second browser, SDB-12 makes the first of two editors' save a
+      # sealed 409 that needs an explicit Reapply, SDB-13 loses a PATCH's answer and replays it with Check again (still one
+      # version step), SDB-14 signs out during such an unknown outcome and SDB-15 delivers a late answer after a user
+      # switch. M7B-INVOICES-P1-R3: SDB-05's sign-out boundary is the page's own initiation of its one logout, not the runner's
+      # observation index; SDB-16 (initiation before sign-out) and SDB-17 (sign-out before initiation) hold the edit-eligibility
+      # read in each order across a user switch: nothing of A's is initiated after the logout and no late answer has any effect.
+      # The step STORES AND EDITS DRAFTS; before it finishes it removes its drafts, lines and created-draft events and clears
+      # their audit subjects, then checks none is left (R8). (When it shared `quality`'s service it had to run after every step
+      # that rolls 028-031 back; on this job's fresh service no other step runs against it.)
+      - name: Shop role levels and customer directory in a real browser against the tenant entry and disposable PostgreSQL (M7A-CUSTOMERS-P3-R2, M7A-CUSTOMERS-P5)
+        timeout-minutes: 12
+        env:
+          TM_POS_TEST_DATABASE_URL: postgres://tmpos_s1b_owner@127.0.0.1:5432/tmpos_s1b_ci
+          TM_POS_TEST_DATABASE_KIND: ci-disposable-service
+        run: |
+          export CHROMIUM_PATH="$(command -v google-chrome)"
+          npx --no-install firebase emulators:exec --only firestore --project demo-tmpos-shop \
+            'node_modules/.bin/tsx --test tests/browser/shopRoleLevels.browser.test.mjs'
 
   appsec:
     runs-on: ubuntu-latest
@@ -846,7 +912,7 @@ jobs:
   # cancelled, skipped or a missing result fails it. No checkout and no token: it reads only the `needs` context.
   # REQUIRED_JOBS must name every job in `needs`; a job in `needs` that is not listed fails the gate too.
   ci-acceptance:
-    needs: [appsec, dependency-audit, quality]
+    needs: [appsec, browser-e2e, dependency-audit, quality]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -855,7 +921,7 @@ jobs:
       - name: Every mandatory job succeeded
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-          REQUIRED_JOBS: appsec dependency-audit quality
+          REQUIRED_JOBS: appsec browser-e2e dependency-audit quality
         shell: node {0}
         run: |
           let needs = null;
