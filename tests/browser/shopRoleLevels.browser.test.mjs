@@ -1876,6 +1876,129 @@ const REQUIRED_SCENARIOS = Object.freeze([
   'SCN-15', 'SCN-16', 'SCN-17', 'SCN-18', 'SCN-19', 'SCN-20', 'SCN-21', 'SCN-22', 'SCN-23', 'SCN-24',
   'SCA-01', 'SCA-02', 'SCA-03', 'SCA-04', 'SCA-05',
 ]);
+
+// ---- scenario failure diagnostics: begin (self-contained; a scratch check evaluates this block on its own) ----
+// Only for the scenarios named here, and only when one fails: a bounded summary printed to the log. Allowlisted fields
+// only — never a query string, header, body, cookie, token, id, name or e-mail. It observes; it never clicks, waits on,
+// retries or asserts anything, and it can neither throw nor replace the test's own failure.
+const DIAG_SCENARIOS = new Set(['SCN-04']);
+const DIAG_ROUTE_WORDS = new Set(['api', 'v1', 'session', 'current', 'login', 'logout', 'stores', 'invoices', 'invoice-drafts',
+  'issue', 'issue-eligibility', 'issue-preview', 'issuing-settings', 'roles', 'levels', 'customers', 'directory', 'credit-notes',
+  'credit-note-attempts', 'payment-attempts', 'payments', 'eligibility', 'void', 'profile', 'discard']);
+const DIAG_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+const DIAG_PHASES = new Set(['idle', 'loading', 'ready', 'denied', 'signed-out', 'rate-limited', 'unavailable']);
+const DIAG_PATHS = new Set(['/', '/login', '/invoices']);
+const DIAG_MAX_REQUESTS = 40;
+const DIAG_PROBE_MS = 2_000;
+const diagOn = (s) => s != null && DIAG_SCENARIOS.has(s.id);
+/** A request path as a route template: allowlisted words kept, every other segment ":x". */
+const diagRoute = (path) => (typeof path === 'string' && path.startsWith('/api/')
+  ? path.split('/').map((w, i) => (i === 0 || DIAG_ROUTE_WORDS.has(w) ? w : ':x')).join('/') : '<non-api>');
+const diagCode = (e) => (e == null || e === '' ? '' : typeof e === 'string' && /^[a-z][a-z0-9_]{0,47}$/.test(e) ? e : '<code>');
+/** Record that a named stage of the scenario was reached (passive: no effect outside the diagnostic scenarios). */
+function diagStage(s, label, page) {
+  if (diagOn(s)) s.stages.push({ label, at: performance.now(), api: s.api.length, frameId: page?.frameId ?? null });
+}
+/** Read-only, bounded look at the Issued section: no click, no request, no wait beyond DIAG_PROBE_MS. Never throws. */
+async function diagProbeIssued(page) {
+  const expression = `(() => { const el = (id) => document.querySelector('[data-testid="' + id + '"]'); const st = el('issued-stores-state');
+    return { path: location.pathname, section: !!el('issued-section'), show: !!el('issued-show'), state: !!st,
+      phase: st ? st.getAttribute('data-phase') : null, retry: !!el('issued-retry'), visibility: document.visibilityState }; })()`;
+  let timer;
+  try {
+    const read = Promise.resolve().then(() => page.evaluate(expression));
+    read.catch(() => {}); // a late failure after the bound must not surface as an unhandled rejection
+    const v = await Promise.race([read, new Promise((_, no) => { timer = setTimeout(() => no(new Error('diag-probe-timeout')), DIAG_PROBE_MS); })]);
+    return {
+      available: true, path: DIAG_PATHS.has(v?.path) ? v.path : 'other', section: v?.section === true, show: v?.show === true,
+      state: v?.state === true, phase: v?.phase == null ? null : DIAG_PHASES.has(v.phase) ? v.phase : 'other', retry: v?.retry === true,
+      visibility: v?.visibility === 'visible' || v?.visibility === 'hidden' ? v.visibility : 'other',
+    };
+  } catch (e) {
+    return { available: false, reason: e?.message === 'diag-probe-timeout' ? 'timeout' : 'evaluate-failed' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+/** Run `wait`; if it fails in a diagnostic scenario, record the Issued section's state, then rethrow the SAME error. */
+async function diagOnTimeout(s, label, page, wait) {
+  try {
+    return await wait();
+  } catch (e) {
+    if (diagOn(s)) {
+      try { s.diag.push({ label, at: performance.now(), api: s.api.length, frameId: page?.frameId ?? null, state: await diagProbeIssued(page) }); } catch { /* never replaces the failure */ }
+    }
+    throw e;
+  }
+}
+/** The summary lines (unprefixed) for a failed diagnostic scenario. Throws only on a malformed `s`; diagEmit guards it. */
+function diagFormat(s, outcome) {
+  const labels = new Map();
+  let duplicate = false;
+  const label = (id, name) => { if (id == null) return; if (labels.has(id)) duplicate = true; labels.set(id, name); };
+  s.pages.forEach((p, i) => label(p.frameId, `page${i + 1}`));
+  s.tabs.forEach((t, i) => label(t, `tab${i + 1}`));
+  const ctx = (id) => labels.get(id) ?? 'unlabelled';
+  const ctxOf = (g) => (g.frameId == null ? 'scenario' : ctx(g.frameId)); // stages and probes; a request is never 'scenario'
+  const rel = (at) => (typeof at === 'number' ? `+${Math.round(at - s.t0)}ms` : '+?ms');
+  const lines = [`outcome=${outcome === 'pass' ? 'pass' : 'fail'} requests=${s.api.length} contexts=${[...labels.values()].join(',') || 'none'}`];
+  const stages = s.stages.slice(-25);
+  lines.push(`stages: ${s.stages.length}${s.stages.length > stages.length ? ` (last ${stages.length} listed)` : ''}`);
+  for (const g of stages) lines.push(`stage ${g.label} ${rel(g.at)} next-request#${g.api} ${ctxOf(g)}`);
+  lines.push(`last completed stage: ${s.stages.at(-1)?.label ?? 'none'}`);
+  for (const d of s.diag) {
+    const v = d.state;
+    lines.push(`timeout state at ${d.label} ${rel(d.at)}#${d.api}/${ctxOf(d)}: ${v.available
+      ? `path=${v.path} section=${v.section} show-button=${v.show} stores-state=${v.state} phase=${v.phase ?? 'absent'} retry=${v.retry} visibility=${v.visibility}`
+      : `unavailable (${v.reason})`}`);
+  }
+  const stageAt = (i) => { let name = 'before-first-stage'; for (const g of s.stages) if (g.api <= i) name = g.label; return name; };
+  const start = Math.max(0, s.api.length - DIAG_MAX_REQUESTS);
+  if (start > 0) lines.push(`(${start} earlier request(s) not listed)`);
+  let unlabelled = 0;
+  for (let i = start; i < s.api.length; i += 1) {
+    const r = s.api[i];
+    const where = ctx(r.frameId);
+    if (where === 'unlabelled') unlabelled += 1;
+    const status = Number.isInteger(r.status) ? String(r.status) : 'no-answer';
+    const code = diagCode(r.error);
+    const took = typeof r.doneAt === 'number' && typeof r.at === 'number' ? ` in ${Math.round(r.doneAt - r.at)}ms` : ' (no answer recorded)';
+    const lost = r.lost === 'request' || r.lost === 'response' ? ` lost-${r.lost}` : '';
+    lines.push(`#${i} ${rel(r.at)} ${where}${r.via === 2 ? '[entry2]' : ''} ${DIAG_METHODS.has(r.method) ? r.method : 'OTHER'} ${diagRoute(r.path)} -> ${status}${code ? ` ${code}` : ''}${took}${lost} [${stageAt(i)}]`);
+  }
+  lines.push(duplicate || unlabelled > 0
+    ? `correlation AMBIGUOUS: ${unlabelled} listed request(s) from no known page or tab${duplicate ? '; two contexts share an id' : ''}; their context is not guessed`
+    : 'correlation: each listed request matched exactly one page or tab');
+  s.pages.forEach((p, i) => {
+    const counts = new Map();
+    for (const l of p.logs ?? []) {
+      if (typeof l !== 'string' || !/error|exception|fail/i.test(l)) continue;
+      const kind = /^(exception|console\.[a-z]+|log\.[a-z]+):/.exec(l)?.[1] ?? 'other';
+      const status = /status of (\d{3})\b/.exec(l)?.[1];
+      const cls = status ? `http-${status}` : /\b(net::ERR_[A-Z_]{1,40}|[A-Z][A-Za-z]{0,40}Error)\b/.exec(l)?.[1] ?? (/unhandled/i.test(l) ? 'unhandled' : 'unclassified');
+      counts.set(`${kind}/${cls}`, (counts.get(`${kind}/${cls}`) ?? 0) + 1);
+    }
+    const kinds = [...counts].slice(0, 12);
+    lines.push(`page${i + 1} error-like logs: ${counts.size === 0 ? 'none' : `${counts.size} kind(s)${counts.size > kinds.length ? `, first ${kinds.length} listed` : ''}`}`);
+    for (const [k, n] of kinds) lines.push(`page${i + 1} log kind ${k} x${n}`);
+  });
+  // Last guard: no value this scenario knows to be secret survives, whatever slipped through above.
+  return lines.map((l) => { let out = l; for (const v of s.secrets) if (typeof v === 'string' && v.length >= 6) out = out.split(v).join('<redacted>'); return redact(out).slice(0, 300); });
+}
+/** Print the summary of a FAILED diagnostic scenario; returns the lines (null otherwise). Never throws. */
+function diagEmit(s, outcome, log = console.log) {
+  if (outcome === 'pass' || !diagOn(s)) return null;
+  try {
+    const lines = diagFormat(s, outcome);
+    for (const l of lines) log(`[SCN-DIAG ${s.id}] ${l}`);
+    return lines;
+  } catch (e) {
+    try { log(`[SCN-DIAG ${s.id}] diagnostic unavailable: ${/^[A-Za-z]{1,40}$/.test(e?.name ?? '') ? e.name : 'error'}`); } catch { /* nothing more to report */ }
+    return null;
+  }
+}
+// ---- scenario failure diagnostics: end ----
+
 const registered = new Set();
 const repeated = [];
 
@@ -1883,7 +2006,7 @@ function scenario(id, title, fn, timeout = 180_000) {
   if (registered.has(id)) repeated.push(id);
   registered.add(id);
   test(`${id}: ${title}`, { timeout }, async () => {
-    st = { id, api: [], idp: [], firestore: [], blocked: [], gates: new Set(), profileGates: new Set(), idpGates: new Set(), releases: [], tamper: null, lose: null, pages: [], tabs: [], second: new Set(), secrets: new Set(), notes: {} };
+    st = { id, api: [], idp: [], firestore: [], blocked: [], gates: new Set(), profileGates: new Set(), idpGates: new Set(), releases: [], tamper: null, lose: null, pages: [], tabs: [], second: new Set(), secrets: new Set(), notes: {}, t0: performance.now(), stages: [], diag: [] };
     const s = st;
     const errorsBefore = browser.interceptErrors.length;
     let outcome = 'fail';
@@ -1898,9 +2021,11 @@ function scenario(id, title, fn, timeout = 180_000) {
     } finally {
       s.tamper = null;
       for (const release of s.releases) release();
+      const diagnostic = diagEmit(s, outcome); // failure-only; before any page or tab is closed; never throws
       evidence.scenarios[id] = {
         title, outcome, notes: s.notes, api: s.api.map(apiLine), idp: s.idp, firestore: s.firestore.length, blocked: s.blocked.map(redact),
         pageLogs: s.pages.flatMap((p) => p.logs).filter((l) => /error|exception|fail/i.test(l)).slice(0, 20).map(redact),
+        ...(diagnostic === null ? {} : { diagnostic }),
       };
       for (const targetId of s.tabs) await browser.send('Target.closeTarget', { targetId }).catch(() => {});
       for (const page of s.pages) await page.close();
@@ -7785,12 +7910,16 @@ async function settingsAudits(tenant) {
 async function openIssued(page) {
   const from = st.api.length;
   await go(page, '/invoices');
+  diagStage(st, 'openIssued:navigated', page);
   await page.waitFor(`!!${q('issued-show')}`, 30_000, 'the Issued invoices section offers Show');
   await page.settle();
+  diagStage(st, 'openIssued:show-offered', page);
   const early = sentBy(page, (r) => isSettingsRead(r) || isSettingsPut(r), from).map(apiLine);
   assert.deepEqual(sentBy(page, isIssuingRoute, from).map(apiLine), [], 'no issuing request — settings, issue or issued read — before "Show issued invoices"');
   await page.click(by('issued-show'));
-  await waitData(page, 'issued-stores-state', 'phase', 'ready');
+  diagStage(st, 'openIssued:show-pressed', page);
+  await diagOnTimeout(st, 'openIssued:stores-ready', page, () => waitData(page, 'issued-stores-state', 'phase', 'ready'));
+  diagStage(st, 'openIssued:stores-ready', page);
   return early;
 }
 /**
@@ -9609,10 +9738,14 @@ async function voidShop(label, n, { stores = ['main'], long = false } = {}) {
 /** `who` signed in on a new page (writes recorded first), Issued invoices shown and `store` chosen, its `n` invoices listed. */
 async function voidPage(who, store, n) {
   const page = await recordWrites(await openPage());
+  diagStage(st, 'voidPage:page-opened', page);
   await signIn(page, who);
+  diagStage(st, 'voidPage:signed-in', page);
   await openIssued(page);
   await pickIssuedStore(page, store);
+  diagStage(st, 'voidPage:store-picked', page);
   await waitIssuedRows(page, n, 'the issued invoices listed');
+  diagStage(st, 'voidPage:rows-listed', page);
   return page;
 }
 /** Open row `id`'s dialog and wait for its detail AND its void eligibility answers; the record index the open began at. */
@@ -12308,6 +12441,7 @@ scenario('SCN-04', 'M7B-CREDITNOTES CN-P2 P2-81 (B) SESSION ISOLATION, OWNER →
   const { tenant, main, boss, id, notes } = await creditShop('n4', clerkNotes(52));
   await seedReleasedAttempts(id, boss.id, 51);
   const other = await actor('n4-owner2', [grant(tenant, 'store_owner'), storeGrant(tenant, main.id, 'store_owner')], { role: 'store_owner' });
+  diagStage(st, 'part1:start');
   const page = await voidPage(boss, main.id, 1);
   const opened = await openVoidable(page, main.id, id, 1);
   await creditSettled(page, main.id, opened, 50);
@@ -12316,10 +12450,12 @@ scenario('SCN-04', 'M7B-CREDITNOTES CN-P2 P2-81 (B) SESSION ISOLATION, OWNER →
   const aTokens = [...new Set(sentBy(page, () => true).flatMap(tokensOf))];
   await watchCreditList(page);
   const from = st.api.length;
+  diagStage(st, 'part1:switch', page);
   await switchInOtherTab(page, other);
   await quiet(page, from);
   await page.settle();
   record('SCN-04', { phase: 'switched', dialog: await has(page, 'issued-view'), sent: sentBy(page, () => true, from).map(apiLine) });
+  diagStage(st, 'part1:read-again', page);
   const reopen = await reopenCredit(page, main.id, id);
   await creditSettled(page, main.id, reopen, 50);
   const moreAt = st.api.length;
@@ -12336,9 +12472,11 @@ scenario('SCN-04', 'M7B-CREDITNOTES CN-P2 P2-81 (B) SESSION ISOLATION, OWNER →
   record('SCN-04', { phase: 'read again', ...seen, sent: sentBy(page, () => true, from).map(apiLine) });
   assert.deepEqual(seen, { snaps: [50, 0, 50, 52], lists: ['page one 200', 'after CN-50 200'], listsCarryA: false, carriersOfA: [] },
     'P2-81 (1): every row of the first session dropped; read again from page one under the session the page holds now; never a mixed list; nothing after the switch carries the first session\'s token but its logout');
+  diagStage(st, 'part1:asserted', page);
   await page.close();
 
   // (2) Between lookup pages: page two's answer (the first session's) held at the front across the switch.
+  diagStage(st, 'part2:start');
   const page2 = await voidPage(boss, main.id, 1);
   const held = gate((r) => r.frameId === page2.frameId && isCreditLookupOf(main.id)(r) && r.query !== '', 'response');
   await openIssuedInvoice(page2, id, 1);
@@ -12347,11 +12485,13 @@ scenario('SCN-04', 'M7B-CREDITNOTES CN-P2 P2-81 (B) SESSION ISOLATION, OWNER →
   await page2.waitFor(async () => (await creditListOf(page2))?.items.length === 50, 30_000, 'the list\'s page one shown');
   await watchCreditList(page2);
   const from2 = st.api.length;
+  diagStage(st, 'part2:switch', page2);
   await switchInOtherTab(page2, other);
   held.release();
   await page2.waitFor(() => lookupTwo.handedBack === true, 15_000, 'the held page two handed back to the browser');
   await delay(1_500); // whatever the released answer would make the page do, it has done
   await page2.settle();
+  diagStage(st, 'part2:read-again', page2);
   const reopen2 = await reopenCredit(page2, main.id, id);
   await creditSettled(page2, main.id, reopen2, 50);
   let attemptsInAnswer = null;
@@ -12364,6 +12504,7 @@ scenario('SCN-04', 'M7B-CREDITNOTES CN-P2 P2-81 (B) SESSION ISOLATION, OWNER →
   assert.deepEqual({ pageTwo: seen2.pageTwo, attemptsInAnswer: seen2.attemptsInAnswer, after: seen2.after, end: seen2.lookups.at(-1), firstOwnersRows: seen2.lookups.filter((l) => !/:0$/.test(l) && l !== 'none') },
     { pageTwo: '200', attemptsInAnswer: 1, after: ['page one 200'], end: 'exhausted:0', firstOwnersRows: [] },
     'P2-81 (2): the first session\'s page two (its last attempt) joined nothing; the lookup never showed the first owner\'s rows here and, read again, it is the second owner\'s: exhausted, no row');
+  diagStage(st, 'part2:asserted', page2);
 }, 300_000);
 
 scenario('SCN-05', 'M7B-CREDITNOTES CN-P2 P2-82 (B) SESSION ISOLATION, OWNER → ANOTHER USER WHO IS NOT AN OWNER — 52 credit notes; the owner\'s page shows page one with the names; a second tab of the same browser context signs in as a manager of the store (Invoices View, Customers View): this page drops every row and name; read again in this page under the session it holds now, the list has no "Issued by" line and no earlier name anywhere on the page, the attempts lookup is ONE 403 that ONE fresh check confirms, its state denied with no row, and no credit or withdraw control is rendered; no list it showed mixes chains; which user ends signed in is not asserted', async () => {
