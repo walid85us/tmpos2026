@@ -740,6 +740,26 @@ jobs:
         run: npm run build:server:tenant
       - name: Forbidden-artifact scan
         run: npm run forbidden:check
+      # CI-RELIABILITY-HARDENING-R5 — the dependency audit (SCA) runs in its own `dependency-audit` job below, unchanged,
+      # so a failure, timeout or cancellation of an earlier step here can no longer skip it.
+
+  # CI-RELIABILITY-HARDENING-R5 — the dependency audit, moved out of `quality` (where it was the last step) so it runs on
+  # every run and can be rerun on its own. Same commit, runner, Node, lockfile gate and clean install as `quality`; both
+  # audits, the fail-closed reconciler and its thresholds are unchanged. Mandatory through `ci-acceptance`.
+  dependency-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: { fetch-depth: 0 }
+      # actions/setup-node@v4.1.0
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af
+        with: { node-version: '20', cache: npm }
+      # This job installs too, so it carries the same pre-install gate (see `quality`).
+      - name: Lockfile portability (public registry only — must run before install)
+        run: npm run lockfile:check
+      - run: npm ci
       - name: Dependency audit (SCA) — fail-closed reconciler (never a raw exit)
         run: |
           set +e
@@ -820,3 +840,37 @@ jobs:
           test -s "$OUT/current.json" || { echo "Empty/missing gitleaks current-tree report — failing the gate"; exit 1; }
           test -s "$OUT/history.json" || { echo "Empty/missing gitleaks history report — failing the gate"; exit 1; }
           GITLEAKS_CURRENT="$OUT/current.json" GITLEAKS_HISTORY="$OUT/history.json" node scripts/check-security-gates.mjs
+
+  # CI-RELIABILITY-HARDENING-R5 — the run's single result. It runs after every mandatory job even when one fails, is
+  # skipped or is cancelled (always()), and passes only when EVERY job it needs reports exactly `success`: failure,
+  # cancelled, skipped or a missing result fails it. No checkout and no token: it reads only the `needs` context.
+  # REQUIRED_JOBS must name every job in `needs`; a job in `needs` that is not listed fails the gate too.
+  ci-acceptance:
+    needs: [appsec, dependency-audit, quality]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every mandatory job succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          REQUIRED_JOBS: appsec dependency-audit quality
+        shell: node {0}
+        run: |
+          let needs = null;
+          try { needs = JSON.parse(process.env.NEEDS_JSON ?? ''); } catch { needs = null; }
+          const required = (process.env.REQUIRED_JOBS ?? '').split(/\s+/).filter(Boolean);
+          const isObject = needs !== null && typeof needs === 'object' && !Array.isArray(needs);
+          let ok = isObject && required.length > 0;
+          if (!isObject) console.log('needs context missing or unreadable');
+          if (required.length === 0) console.log('REQUIRED_JOBS is empty');
+          const names = new Set([...required, ...(isObject ? Object.keys(needs) : [])]);
+          for (const name of [...names].sort()) {
+            const result = isObject && typeof needs[name] === 'object' && needs[name] !== null ? needs[name].result : undefined;
+            const listed = required.includes(name);
+            console.log(`${name}: ${result ?? 'missing'}${listed ? '' : ' (in needs but not in REQUIRED_JOBS)'}`);
+            if (result !== 'success' || !listed) ok = false;
+          }
+          if (!ok) { console.log('::error::not every mandatory job succeeded; this run is not integration-ready'); process.exit(1); }
+          console.log('every mandatory job succeeded');
