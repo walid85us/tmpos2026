@@ -1652,6 +1652,29 @@ test('RLR-06: a fresh connection sends no array-type query of its own, so a tran
   }
 });
 
+/**
+ * RLR-09's "a limit answered as an allowance" control, judged in three distinct outcomes (CI-RELIABILITY-HARDENING-R5):
+ *   * not exercised — no consume of the burst carries the defect (answered allowed while its own committed transaction
+ *     decided a limit): it fails as "control not exercised", never as if the account had accepted the defect;
+ *   * exercised and refused — the account throws its faithful-answer refusal, naming a consume that carries the defect;
+ *   * exercised and accepted — the account does not throw: it fails as "accepted".
+ * A refusal by any other assertion, a refusal naming a consume without the defect, or any other error (a setup error, say)
+ * fails as well, so none of them can stand in for the refusal. `validate` is the account; RLR-11 mutates it.
+ */
+function judgeLimitAnsweredAsAllowance(run, limit, consumed, label, validate = assertBurst) {
+  const carriers = run.calls.filter((c) => c.answer.outcome === 'allowed' && c.txs.length === 1 && c.txs[0].ended === 'committed'
+    && c.txs[0].decision?.outcome === 'limited').map((c) => c.id);
+  assert.ok(carriers.length > 0, `${label}: control not exercised — no consume was answered allowed for a limit its own transaction committed, so the defect never reached the account ${describeBurst(run)}`);
+  let refusal = null;
+  try { validate(run, limit, consumed, label); } catch (err) { refusal = err; }
+  assert.ok(refusal !== null, `${label}: control exercised by ${carriers.length} consume(s) and accepted — the account let a limit answered as an allowance pass`);
+  const message = String(refusal?.message ?? refusal);
+  assert.match(message, /answer is exactly what its own transaction decided/, `${label}: refused, but not by the faithful-answer check: ${message}`);
+  const named = /consume (\S+)'s answer is exactly/.exec(message)?.[1];
+  assert.ok(carriers.includes(named), `${label}: the refusal names consume ${named}, which does not carry the defect`);
+  return carriers.length;
+}
+
 test('RLR-09: the burst account refuses what a defective adapter or store would do — an allowance for an unavailable consume, a limit answered as an allowance, an unavailable answer before the deadline, a retry, a send after the answer, a double spend, an early refusal and a store fault', async () => {
   const [inner] = fourTraced();
   // Each control is refused by the account's own assertion for that defect — not merely by some assertion.
@@ -1662,8 +1685,6 @@ test('RLR-09: the burst account refuses what a defective adapter or store would 
       /only the deadline or its transaction's failure answers unavailable/],
     ['a send after the answer', (r, s) => inner.consume(r, s).then((a) => { if (a.outcome === 'unavailable') void inner.consume(r, live()); return a; }),
       /nothing is retried or replayed|nothing is sent once its deadline has passed/],
-    ['a limit answered as an allowance', (r, s) => inner.consume(r, s).then((a) => (a.outcome === 'limited' ? { outcome: 'allowed', remaining: 0 } : a)),
-      /answer is exactly what its own transaction decided/],
     ['a retry of an unavailable consume', (r, s) => inner.consume(r, s).then((a) => (a.outcome === 'unavailable' ? inner.consume(r, live()) : a)),
       /nothing is retried or replayed|nothing is sent once its deadline has passed/],
   ];
@@ -1678,6 +1699,22 @@ test('RLR-09: the burst account refuses what a defective adapter or store would 
     }
     const consumed = (await rowsOf([k]))[0]?.consumed ?? 0; // no row: nothing reached the store
     assert.throws(() => assertBurst(run, 5, consumed, label), refusal, `${label}: refused`);
+  }
+  // A limit answered as an allowance (CI-RELIABILITY-HARDENING-R5). In the loop above, a limit could be decided only after
+  // five grants had committed in time in the one line under the 5 ms delay, and a slow runner committed fewer (CI 38872647754
+  // attempt 2, CI 50427301518): the defect never fired, and the control failed as if the account had accepted it. Here the
+  // bucket is filled first, outside the burst, as the defective stores below open theirs, so every decision the burst commits
+  // is a limit and the first one answered in time carries the defect; no delay is forced, as no unavailable answer is needed.
+  {
+    const label = 'a limit answered as an allowance';
+    const k = key(`rlr09-${label}`);
+    assert.deepEqual(await inner.consume(req(k, 5, 6_000, 5), live()), allowed(0), `${label}: the fill outside the burst spends the whole bucket`);
+    assert.equal((await rowsOf([k]))[0]?.consumed, 5, `${label}: the owner-side count shows the bucket full before the burst`);
+    const limitAsAllowance = (r, s) => inner.consume(r, s).then((a) => (a.outcome === 'limited' ? { outcome: 'allowed', remaining: 0 } : a));
+    const run = await burst([{ consume: limitAsAllowance }], Array.from({ length: 40 }, () => req(k, 5)));
+    const [{ consumed }] = await rowsOf([k]);
+    // The fill spent all 5 outside the burst: what the burst saw was a bucket of 0.
+    judgeLimitAnsweredAsAllowance(run, 0, consumed - 5, label);
   }
   // Defective stores, each behind the real kernel: the first transaction runs the real routine, the rest misbehave.
   const stores = [
@@ -1956,6 +1993,40 @@ async function perfAccount(t, { calls, loop, closesBefore, before, hot, account 
   for (const c of failing.slice(0, 12)) t.diagnostic(`M6R-PERF consume: ${JSON.stringify(timelineOf(c, calls))}`);
   if (failing.length > 12) t.diagnostic(`M6R-PERF consume: ${failing.length - 12} more not shown`);
 }
+
+test('RLR-11: RLR-09\'s "a limit answered as an allowance" control, judged with the real account and no database — a limit its own transaction committed, answered as an allowance, is refused by the faithful-answer check; a burst where no consume carries that defect fails as "control not exercised"; an account that accepts it, or refuses it by another check, fails as such; valid accounting still passes', () => {
+  // Synthetic consumes, no database, as in RLR-10: each sent one transaction that committed the routine's `decision`.
+  const consume = (i, decision, answer = decision) => ({
+    id: `rlr11:${i}`, instance: 0, cost: 1, key: 'k', start: 0, called: 0, answeredAt: 10, elapsed: 10, deadlineAt: null, answer,
+    txs: [{ at: 1, workAt: 2, decision, decidedAt: 3, ended: 'committed', endedAt: 4 }],
+  });
+  const LIMITED = { outcome: 'limited', retryAfterMs: 1_000 };
+  const label = 'a limit answered as an allowance';
+  // Valid accounting passes: a full bucket answered limited throughout, and a bucket of 2 granted down to zero, then limited.
+  const full = { calls: [0, 1, 2].map((i) => consume(i, LIMITED)), ms: 10 };
+  assert.doesNotThrow(() => assertBurst(full, 0, 0, 'honest, full'));
+  const mixed = { calls: [consume(0, allowed(1)), consume(1, allowed(0)), consume(2, LIMITED)], ms: 10 };
+  assert.doesNotThrow(() => assertBurst(mixed, 2, 2, 'honest, mixed'));
+  // The defect: consume 1's committed limit answered as an allowance. The real account refuses it by its faithful-answer
+  // check, naming consume 1, and the control is judged exercised and refused.
+  const defect = { calls: [consume(0, LIMITED), consume(1, LIMITED, allowed(0)), consume(2, LIMITED)], ms: 10 };
+  assert.throws(() => assertBurst(defect, 0, 0, label), /consume rlr11:1's answer is exactly what its own transaction decided/);
+  assert.equal(judgeLimitAnsweredAsAllowance(defect, 0, 0, label), 1);
+  // No consume carries the defect — CI 50427301518's shape: five grants in time, the rest unavailable unsent — so the
+  // control was not exercised, and says so instead of reporting a missing refusal. The same holds for honest limits.
+  const unsent = (i) => ({ ...consume(i, LIMITED), answer: UNAVAILABLE, answeredAt: 500, elapsed: 500, txs: [] });
+  const notExercised = { calls: [...[4, 3, 2, 1, 0].map((left, i) => consume(i, allowed(left))), unsent(5), unsent(6)], ms: 500 };
+  assert.throws(() => judgeLimitAnsweredAsAllowance(notExercised, 5, 5, label), /control not exercised/);
+  assert.throws(() => judgeLimitAnsweredAsAllowance(full, 0, 0, label), /control not exercised/);
+  // Deliberate mutations of the account: one that accepts the defect, one that refuses it by another check, one whose
+  // refusal names a consume without the defect, and a setup error — none passes for the refusal.
+  assert.throws(() => judgeLimitAnsweredAsAllowance(defect, 0, 0, label, () => {}), /control exercised by 1 consume\(s\) and accepted/);
+  assert.throws(() => judgeLimitAnsweredAsAllowance(defect, 0, 0, label, () => assert.fail(`${label}: consume rlr11:1 answered allowed without a committed transaction`)),
+    /refused, but not by the faithful-answer check/);
+  assert.throws(() => judgeLimitAnsweredAsAllowance(defect, 0, 0, label, () => assert.fail(`${label}: consume rlr11:0's answer is exactly what its own transaction decided`)),
+    /which does not carry the defect/);
+  assert.throws(() => judgeLimitAnsweredAsAllowance(defect, 0, 0, label, () => { throw new TypeError('setup failed'); }), /refused, but not by the faithful-answer check: setup failed/);
+});
 
 test('M6R-PERF: 2000 consumes at concurrency 32 over two instances, hot and cold buckets — exact accounting and nothing unavailable', async (t) => {
   const CONCURRENCY = 32;
