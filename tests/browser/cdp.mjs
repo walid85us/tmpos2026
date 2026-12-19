@@ -1,10 +1,10 @@
 // Minimal Chrome DevTools Protocol driver over --remote-debugging-pipe.
 // Chromium reads commands on fd 3 and writes responses/events on fd 4, NUL-delimited JSON.
 // No ports, no WebSocket, no dependencies.
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 export const HERMETIC_ARGS = [
   '--headless=new', '--no-sandbox', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
@@ -40,17 +40,93 @@ export function findChromium() {
 export async function launch({ executable = findChromium(), args = HERMETIC_ARGS } = {}) {
   if (!executable) throw new Error('Chromium not found');
   const profile = mkdtempSync(join(tmpdir(), 'tmpos-cdp-'));
+  const t0 = performance.now();
+  const since = () => Math.round(performance.now() - t0);
+  const at = {}; // first time each start-up stage was seen, ms after the spawn call; read only on failure
+  const mark = (stage) => { at[stage] ??= since(); };
   const proc = spawn(executable, [...args, `--user-data-dir=${profile}`, '--remote-debugging-pipe', 'about:blank'], {
     stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
   });
   const browser = new Browser(proc, profile);
+  proc.once('spawn', () => mark('spawn'));
+  proc.stdio[4].once('data', () => mark('firstReply'));
+  let stderrHead = '';
+  let stderrChars = 0;
+  proc.stderr.on('data', (d) => {
+    mark('firstStderr');
+    const s = String(d);
+    stderrChars += s.length;
+    if (stderrHead.length < STDERR_EDGE) stderrHead += s;
+  });
   try {
+    mark('versionSent');
     await browser.send('Browser.getVersion', {}, undefined, 15_000); // proves the pipe is live
   } catch (e) {
-    await browser.close();
-    throw new Error(redact(`Chromium did not answer on the pipe: ${e.message}\n${browser.stderr.slice(-2000)}`));
+    mark('failed');
+    const state = proc.exitCode === null && proc.signalCode === null ? 'still running' : `exited (code ${proc.exitCode}, signal ${proc.signalCode})`;
+    const late = []; // replies to requests that already gave up (the timed-out getVersion), seen only while shutting down
+    browser.onUnmatchedReply = (id) => { if (late.length < 5) late.push(`id ${id} at ${since()}ms`); };
+    let shutdown;
+    try { shutdown = await browser.close(); } catch (ce) { shutdown = `cleanup failed (${ce?.code ?? ce?.name ?? 'error'})`; }
+    let report;
+    try {
+      const stages = ['spawn', 'firstStderr', 'firstReply', 'versionSent', 'failed'].map((k) => `${k}=${at[k] ?? '-'}`).join(' ');
+      report = [
+        `launch diagnostics: executable ${basename(executable)}, version ${await executableVersion(executable)}`,
+        `stages (ms after spawn): ${stages}`,
+        `at failure: ${state}; shutdown: ${shutdown}; then code ${proc.exitCode}, signal ${proc.signalCode}`,
+        `late replies during shutdown: ${late.length > 0 ? late.join(', ') : 'none'}`,
+        `stderr (${stderrChars} chars):`,
+        stderrExcerpt(stderrHead, browser.stderr, stderrChars),
+      ].join('\n');
+    } catch (de) {
+      report = `launch diagnostics unavailable (${de?.name ?? 'error'})`; // never in place of the start-up failure itself
+    }
+    throw new Error(redact(`Chromium did not answer on the pipe: ${e.message}\n${report}`));
   }
   return browser;
+}
+
+const STDERR_EDGE = 2000;
+
+/** Beyond redact(): whole-line credential words and NAME=value (environment-style) text never leave stderr. */
+const scrubStderr = (s) => s
+  .replace(/\b(authorization|set-cookie|cookie|bearer|token|secret|passw(?:or)?d|api[_-]?key)\b[^\n]*/gi, '$1 <redacted>')
+  .replace(/\b[A-Z][A-Z0-9_]{2,}=\S+/g, '<env redacted>');
+
+/** Drops a last line the process did not finish writing. */
+const endOnLine = (s) => {
+  const end = s.lastIndexOf('\n');
+  return end === s.length - 1 ? s : `${s.slice(0, end + 1)}[partial line omitted]`;
+};
+
+/** First and last STDERR_EDGE chars of stderr, cut on line ends: redact() must only ever see whole lines. */
+function stderrExcerpt(head, tail, total) {
+  if (total <= 2 * STDERR_EDGE) return scrubStderr(endOnLine(tail)); // all of it is still in the 20 000-char tail buffer
+  const h = head.slice(0, STDERR_EDGE);
+  const t = tail.slice(-STDERR_EDGE);
+  const hEnd = h.lastIndexOf('\n');
+  const tStart = t.indexOf('\n');
+  return scrubStderr(`${hEnd === -1 ? '[partial line omitted]' : h.slice(0, hEnd)}\n[middle omitted]\n${tStart === -1 ? '[partial line omitted]' : endOnLine(t.slice(tStart + 1))}`);
+}
+
+/** `<executable> --version`, first line, bounded in time and size; failure is reported, never thrown. */
+function executableVersion(executable) {
+  return new Promise((resolve) => {
+    const failed = (err) => resolve(`unavailable (${err.killed ? 'timed out' : typeof err.code === 'number' ? `exit ${err.code}` : err.code ?? 'error'})`);
+    // execFile answers only once its pipes close; a grandchild holding them must not stall the report.
+    const hard = setTimeout(() => resolve('unavailable (timed out)'), 3500);
+    hard.unref();
+    try {
+      execFile(executable, ['--version'], { timeout: 3000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024, windowsHide: true }, (err, stdout) => {
+        clearTimeout(hard);
+        if (err) failed(err);
+        else resolve(JSON.stringify(String(stdout).trim().split('\n')[0].slice(0, 200)));
+      });
+    } catch (err) {
+      failed(err);
+    }
+  });
 }
 
 class Browser {
@@ -64,6 +140,7 @@ class Browser {
     this.profile = profile;
     this.stderr = '';
     this.interceptErrors = [];
+    this.onUnmatchedReply = null;
     this.exited = new Promise((r) => proc.once('exit', r));
     proc.stderr.on('data', (d) => { this.stderr = (this.stderr + d).slice(-20_000); });
     proc.stdio[3].on('error', () => {});
@@ -83,7 +160,7 @@ class Browser {
       this.#buf = this.#buf.subarray(i + 1);
       if (msg.id !== undefined) {
         const p = this.#pending.get(msg.id);
-        if (!p) continue;
+        if (!p) { this.onUnmatchedReply?.(msg.id); continue; }
         this.#pending.delete(msg.id);
         clearTimeout(p.timer);
         if (msg.error) p.reject(new Error(redact(`${p.method}: ${msg.error.message}`)));
@@ -148,14 +225,20 @@ class Browser {
     return page;
   }
 
+  /** Resolves to how the shutdown went (launch's failure diagnostics print it; other callers ignore it). */
   async close() {
+    let outcome = 'already exited';
     if (this.proc.exitCode === null && this.proc.signalCode === null) {
-      await Promise.race([this.send('Browser.close', {}, undefined, 5000).catch(() => {}), this.exited]);
-      if (this.proc.exitCode === null && this.proc.signalCode === null) this.proc.kill('SIGKILL');
+      outcome = await Promise.race([
+        this.send('Browser.close', {}, undefined, 5000).then(() => 'Browser.close answered', (e) => `Browser.close failed (${e.message})`),
+        this.exited.then(() => 'exited'),
+      ]);
+      if (this.proc.exitCode === null && this.proc.signalCode === null) { this.proc.kill('SIGKILL'); outcome += ', then SIGKILL'; }
       await Promise.race([this.exited, sleep(5000)]);
     }
     // Chromium's helpers can still be flushing into the profile just after exit; retry, don't fail the run.
     rmSync(this.profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    return outcome;
   }
 }
 
