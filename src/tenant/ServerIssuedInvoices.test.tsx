@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
 import { StrictMode } from 'react';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, cleanup, createEvent, fireEvent, render as rtlRender, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ACTIVITY_TEXT, CREDIT_TEXT, creditNoteHoldsSignIns, ISSUED_TEXT, IssuedInvoiceDialog, LIST_TEXT, PAYMENTS_TEXT, REVERSE_TEXT, SETTINGS_RULE_TEXT, SETTINGS_TEXT, ServerIssuedInvoices, WITHDRAW_TEXT, VIEW_TEXT, VOID_REFUSED_TEXT, VOID_SIGNIN_WAIT_MS, VOID_TEXT, type IssuedPaymentsCapability, type IssuedVoidCapability, type IssuedReadAnswer, type PaymentsReadAnswer, type ServerIssuedInvoicesProps, type VoidPress, type VoidSendOutcome, type CreditReads } from './ServerIssuedInvoices';
@@ -6211,6 +6211,8 @@ describe('Issued invoices — payments in the issued dialog (M7B-PAYMENTS-P2A)',
 
   it('SII-161. a sign-out while page one is out, or its 401, ends the section the session-end way (the dialog closes; only Reconnect signs in again)', async () => {
     const { server, r } = await setup();
+    // Runs after afterEach's unmount, pass or fail: no held read outlives the test.
+    onTestFinished(() => { for (const h of server.held.splice(0)) h.release(); });
     server.hold.payments = 1;
     await open(2);
     await waitFor(() => expect(server.held).toHaveLength(1));
@@ -6225,8 +6227,12 @@ describe('Issued invoices — payments in the issued dialog (M7B-PAYMENTS-P2A)',
     await storesReady();
     fireEvent.change(tid('issued-store') as HTMLSelectElement, { target: { value: STORE_1 } });
     await listReady();
+    // Page one is held so the dialog is seen ready first; only the release lets the queued 401 answer.
     server.paymentsStatus.push(401);
+    server.hold.payments = 1;
     await open(2);
+    await waitFor(() => expect(server.held).toHaveLength(1));
+    server.held.shift()!.release();
     await waitFor(() => expect(tid('issued-stores-state')).toHaveAttribute('data-phase', 'signed-out'));
     expect(screen.queryByTestId('issued-view')).toBeNull();
   });
