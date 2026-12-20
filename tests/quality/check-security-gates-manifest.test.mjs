@@ -6,12 +6,12 @@
 // to stay deterministic. No real manifest, scanner, network or secret value is involved.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { checkExpiry } from '../../scripts/check-security-gates.mjs';
+import { checkExpiry, reconcileGitleaks, normalizeGitleaks } from '../../scripts/check-security-gates.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CHECKER = join(ROOT, 'scripts', 'check-security-gates.mjs');
@@ -132,4 +132,82 @@ test('SGE-11 a past expiry fails the gate on every entry kind and status', () =>
     assert.equal(r.code, 1, `${kind}: ${r.out}`);
     assert.match(r.out, new RegExp(`${KINDS[kind].id}: entry expired \\(2000-01-01 <`), kind);
   }
+});
+
+// ---- SGH-*: commit-bound history-only gitleaks allowance (untracked vendored bundle) ----
+
+const C1 = 'a'.repeat(40);
+const C2 = 'b'.repeat(40);
+const VP = 'knowledge-work-plugins/partner-built/zoom-plugin';
+const CUR = [{ rule: 'gcp-api-key', file: 'firebase-applet-config.json', line: 3 }];
+const HO = [{ rule: 'curl-auth-header', file: `${VP}/skills/a.md`, line: 10, commit: C1 }];
+const hist = (...fs) => fs.map((f) => ({ commit: '', ...f }));
+
+test('SGH-01 a history finding matches a history-only tuple only with the same commit', () => {
+  const at = (commit) => reconcileGitleaks(CUR, { history: hist({ ...HO[0], commit }), expectedHistory: HO });
+  assert.deepEqual(at(C1), []);
+  assert.match(at(C2).join('\n'), /gitleaks history: UNEXPECTED secret finding in vendored path: curl-auth-header .*a\.md:10/);
+  assert.match(at('').join('\n'), /UNEXPECTED/, 'a commit-less report never satisfies a commit-bound tuple');
+});
+
+test('SGH-02 a history-only tuple never authorizes a current-tree finding', () => {
+  const p = reconcileGitleaks(CUR, { current: [...CUR, { ...HO[0], commit: '' }], expectedHistory: HO });
+  assert.match(p.join('\n'), /gitleaks current-tree: UNEXPECTED secret finding in vendored path/);
+});
+
+test('SGH-03 a new line or rule in the same history-only path is rejected', () => {
+  for (const f of [{ ...HO[0], line: 11 }, { ...HO[0], rule: 'generic-api-key' }]) {
+    assert.match(reconcileGitleaks(CUR, { history: hist(f), expectedHistory: HO }).join('\n'), /UNEXPECTED/, JSON.stringify(f));
+  }
+});
+
+test('SGH-04 existing commit-less history-only tuples keep rule+file+line matching', () => {
+  const legacy = [{ rule: 'gcp-api-key', file: 'dist/x.js', line: 1 }];
+  assert.deepEqual(reconcileGitleaks(CUR, { history: hist({ ...legacy[0], commit: C2 }), expectedHistory: legacy }), []);
+});
+
+test('SGH-05 normalizeGitleaks carries the reporting commit (empty in --no-git mode)', () => {
+  assert.deepEqual(normalizeGitleaks([{ RuleID: 'r', File: '/repo/a', StartLine: 2, Commit: C1 }, { RuleID: 'r', File: '/scan/a', StartLine: 2 }]),
+    [{ rule: 'r', file: 'a', line: 2, commit: C1 }, { rule: 'r', file: 'a', line: 2, commit: '' }]);
+});
+
+const hoEntry = (extra = {}) => base('K-HO', {
+  evidenceType: 'gitleaks', path: VP, historyOnly: true, historyOnlyFindingCount: 1,
+  historyOnlyFindings: [{ rule: 'curl-auth-header', file: `${VP}/skills/a.md`, line: 10, commit: C1 }], ...extra,
+});
+
+test('SGH-06 a well-formed history-only entry passes although its path is absent from the checkout', () => {
+  const r = gates([...Object.values(KINDS), hoEntry()]);
+  assert.equal(r.code, 0, r.out);
+});
+
+test('SGH-07 a malformed history-only entry fails closed', () => {
+  const t = (x) => hoEntry({ historyOnlyFindings: [{ rule: 'curl-auth-header', file: `${VP}/skills/a.md`, line: 10, commit: C1, ...x }] });
+  const cases = [
+    [hoEntry({ expectedFindings: [{ rule: 'r', file: 'docs/fixture.md', line: 1 }] }), /must carry no expectedFindings or containingFiles/],
+    [hoEntry({ containingFiles: [{ file: 'docs/fixture.md', blobOid: OID }] }), /must carry no expectedFindings or containingFiles/],
+    [hoEntry({ historyOnlyFindings: [], historyOnlyFindingCount: 0 }), /requires a non-empty historyOnlyFindings/],
+    [hoEntry({ historyOnlyFindingCount: 2 }), /historyOnlyFindingCount \(2\) != historyOnlyFindings\.length \(1\)/],
+    [t({ commit: undefined }), /40-hex commit/], [t({ commit: 'abc' }), /40-hex commit/], [t({ line: 0 }), /positive integer line/],
+    [t({ file: 'src/app.ts' }), /outside the entry path/],
+    [hoEntry({ historyOnlyFindingCount: 2, historyOnlyFindings: [HO[0], HO[0]].map((h) => ({ ...h, file: `${VP}/skills/a.md` })) }), /duplicate history-only finding/],
+    [hoEntry({ expiry: 'never' }), /K-HO: expiry must be a real YYYY-MM-DD calendar date/],
+    [hoEntry({ expiry: '2000-01-01' }), /K-HO: entry expired/],
+    [base('K-HO', { evidenceType: 'manual_static', path: 'src/app.ts', historyOnly: true }), /historyOnly is only valid on a gitleaks entry/],
+  ];
+  for (const [entry, re] of cases) {
+    const r = gates([...Object.values(KINDS), entry]);
+    assert.equal(r.code, 1, `${re}: ${r.out}`);
+    assert.match(r.out, re);
+  }
+});
+
+test('SGH-08 the real manifest: the untracked bundle has only its 31 commit-bound history tuples, no current allowance', () => {
+  const m = JSON.parse(readFileSync(join(ROOT, 'docs/phase-4/m2-security-gate-manifest.json'), 'utf8'));
+  const ho = m.findings.filter((f) => f.historyOnly === true);
+  assert.deepEqual(ho.map((f) => [f.id, f.expiry, f.historyOnlyFindingCount, f.historyOnlyFindings.length]), [['TMPOS-VENDORED-PLUGIN-BUNDLE-HISTORY', '2027-02-28', 31, 31]]);
+  assert.ok(ho[0].historyOnlyFindings.every((h) => h.commit === '2d8d8401ddcf8bf433befac9ac77b3ee8c1cb53a' && h.file.startsWith(`${VP}/`)));
+  assert.equal(m.findings.some((f) => f.id === 'TMPOS-VENDORED-PLUGIN-BUNDLE'), false, 'the current-tree exception is retired, not renewed');
+  const current = m.findings.flatMap((f) => [...(f.expectedFindings || []), ...(f.containingFiles || [])]);
+  assert.equal(current.some((x) => x.file.startsWith('knowledge-work-plugins/')), false);
 });

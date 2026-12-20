@@ -4,3 +4,7 @@ dist-server-tenant/
 node_modules/
 data/
 .claude/
+
+# Vendored third-party Claude-plugin marketplace bundle: local tooling, not repository content
+# (SECURITY-MANIFEST-REVIEW-P1A; history-only manifest entry TMPOS-VENDORED-PLUGIN-BUNDLE-HISTORY).
+/knowledge-work-plugins/

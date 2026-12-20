@@ -20,7 +20,9 @@
 // (every entry, any evidenceType or status), Critical/High not marked blocker, resolved
 // without removalEvidence, a manual_static/semgrep/gitleaks path that no longer exists, a
 // gitleaks entry without a consistent exact expectedFindings inventory, a finding file not
-// OID-bound, a malformed containingFiles/historyOnlyFindings entry, and — with scanner
+// OID-bound, a malformed containingFiles/historyOnlyFindings entry, a historyOnly gitleaks entry
+// (untracked files: exact rule+file+line+commit history tuples only, never a current-tree allowance)
+// that carries current findings or lacks a counted, commit-bound, in-path inventory, and — with scanner
 // results supplied — any new/relocated/stale Semgrep finding, any unexpected gitleaks secret
 // finding, or any changed containing-file blob OID. Never prints secret values (only
 // rule/path/line/counts and whole-file blob OIDs).
@@ -55,6 +57,7 @@ export function normalizeGitleaks(raw) {
     rule: x.RuleID,
     file: String(x.File || '').replace(/^\/scan\//, '').replace(/^\/repo\//, ''),
     line: x.StartLine,
+    commit: String(x.Commit || ''), // '' in --no-git (current-tree) mode
   }));
 }
 
@@ -75,7 +78,12 @@ export function reconcileGitleaks(expectedCurrent, { current = null, history = n
   if (!expC.size) { problems.push('gitleaks reconcile: manifest expectedFindings inventory is empty'); return problems; }
   // History may legitimately carry additional findings that exist only in old commit blobs
   // (e.g. a public client key baked into a removed dist/ bundle) — allowed, never new leaks.
-  const expH = new Set([...(expectedCurrent || []), ...(expectedHistory || [])].map(gkey));
+  // A history-only allowance that carries a commit (an untracked bundle's past additions) matches
+  // rule+file+line AND the reporting commit — the scanner's own fingerprint — so the same line added
+  // by any other commit is a new finding. It never enters expC: never a current-tree allowance.
+  const hkey = (f) => JSON.stringify([f.rule, f.file, f.line, f.commit]);
+  const expH = new Set([...(expectedCurrent || []), ...(expectedHistory || []).filter((h) => !h.commit)].map(gkey));
+  const expHB = new Set((expectedHistory || []).filter((h) => h.commit).map(hkey));
 
   if (Array.isArray(current)) {
     const cur = new Set(current.map(gkey));
@@ -98,7 +106,7 @@ export function reconcileGitleaks(expectedCurrent, { current = null, history = n
     // Commit-scoped: every finding must be a KNOWN expected finding (current or history-only),
     // no new leak anywhere; we do not require every finding to appear at every commit.
     for (const f of history) {
-      if (!expH.has(gkey(f))) {
+      if (!expH.has(gkey(f)) && !expHB.has(hkey(f))) {
         const where = f.file.startsWith(VENDORED_PREFIX) ? 'vendored path' : 'APP/M2 path';
         problems.push(`gitleaks history: UNEXPECTED secret finding in ${where}: ${f.rule} ${f.file}:${f.line}`);
       }
@@ -244,7 +252,25 @@ export function runGates() {
       if (v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0)) problems.push(`${tag}: evidenceType '${et}' requires non-empty '${k}'`);
     }
     if (et === 'dependency_audit' && f.reachability && !REACHABILITY_ENUM.has(f.reachability)) problems.push(`${tag}: invalid reachability '${f.reachability}' (not in reachabilityEnum)`);
-    if (et === 'gitleaks') {
+    if (f.historyOnly !== undefined && et !== 'gitleaks') problems.push(`${tag}: historyOnly is only valid on a gitleaks entry`);
+    if (et === 'gitleaks' && f.historyOnly === true) {
+      // History-only: the files are no longer tracked, so the entry binds and allows nothing current —
+      // only its exact, commit-bound past additions. Expiry and the generic checks still apply.
+      const ho = f.historyOnlyFindings;
+      if ((f.expectedFindings ?? []).length || (f.containingFiles ?? []).length) problems.push(`${tag}: a historyOnly gitleaks entry must carry no expectedFindings or containingFiles (it never authorizes a current-tree finding)`);
+      if (!Array.isArray(ho) || !ho.length) problems.push(`${tag}: a historyOnly gitleaks entry requires a non-empty historyOnlyFindings inventory`);
+      else {
+        if (f.historyOnlyFindingCount !== ho.length) problems.push(`${tag}: historyOnlyFindingCount (${f.historyOnlyFindingCount}) != historyOnlyFindings.length (${ho.length})`);
+        const seenH = new Set();
+        for (const h of ho) {
+          const k = JSON.stringify([h?.rule, h?.file, h?.line, h?.commit]);
+          if (typeof h?.rule !== 'string' || !h.rule || typeof h.file !== 'string' || !Number.isInteger(h.line) || h.line < 1 || !/^[0-9a-f]{40}$/.test(h.commit || '')) problems.push(`${tag}: each historyOnlyFindings entry needs rule + file + positive integer line + 40-hex commit`);
+          else if (typeof f.path !== 'string' || !h.file.startsWith(`${f.path}/`)) problems.push(`${tag}: history-only finding ${h.file} is outside the entry path`);
+          if (seenH.has(k)) problems.push(`${tag}: duplicate history-only finding ${k}`);
+          seenH.add(k);
+        }
+      }
+    } else if (et === 'gitleaks') {
       if (!Array.isArray(f.expectedFindings) || f.expectedFindings.length === 0) problems.push(`${tag}: gitleaks entry requires a non-empty expectedFindings inventory (exact reconciliation, not a directory waiver)`);
       else if (f.expectedFindingCount !== undefined && f.expectedFindingCount !== f.expectedFindings.length) problems.push(`${tag}: expectedFindingCount (${f.expectedFindingCount}) != expectedFindings.length (${f.expectedFindings.length})`);
       // Coverage invariant: every current finding's containing file MUST be OID-bound,
@@ -259,7 +285,7 @@ export function runGates() {
     }
     if (f.path && WILDCARD.test(f.path)) problems.push(`${tag}: path '${f.path}' is a blanket/wildcard scope`);
     if (f.fingerprint && WILDCARD.test(f.fingerprint)) problems.push(`${tag}: wildcard fingerprint`);
-    if (PATH_MUST_EXIST.has(et) && f.path && !existsSync(f.path)) problems.push(`${tag}: ${et} path '${f.path}' no longer exists`);
+    if (PATH_MUST_EXIST.has(et) && f.historyOnly !== true && f.path && !existsSync(f.path)) problems.push(`${tag}: ${et} path '${f.path}' no longer exists`);
     problems.push(...checkExpiry(f, today));
     const sev = String(f.severity || '').toLowerCase();
     if (!['critical', 'high', 'medium', 'low'].includes(sev)) problems.push(`${tag}: invalid severity '${f.severity}'`);
@@ -287,10 +313,10 @@ export function runGates() {
   const glCur = process.env.GITLEAKS_CURRENT;
   const glHist = process.env.GITLEAKS_HISTORY;
   if (glCur || glHist) {
-    const glEntries = findings.filter((f) => f.evidenceType === 'gitleaks' && Array.isArray(f.expectedFindings));
+    const glEntries = findings.filter((f) => f.evidenceType === 'gitleaks' && (Array.isArray(f.expectedFindings) || f.historyOnly === true));
     if (!glEntries.length) problems.push('gitleaks reconcile: no gitleaks entry with expectedFindings in manifest');
     else {
-      const expectedCurrent = glEntries.flatMap((e) => e.expectedFindings);
+      const expectedCurrent = glEntries.flatMap((e) => e.expectedFindings || []);
       const expectedHistory = glEntries.flatMap((e) => e.historyOnlyFindings || []);
       const containingFiles = glEntries.flatMap((e) => e.containingFiles || []);
       const currentOids = {};

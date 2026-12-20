@@ -214,7 +214,7 @@ test('normalizeGitleaks: strips /scan and /repo mount prefixes and maps raw fiel
     { RuleID: 'curl-auth-user', File: `/repo/${VP}/zoom-mcp/concepts/oauth-setup.md`, StartLine: 122 },
   ]);
   assert.deepEqual(norm, [
-    { rule: 'generic-api-key', file: `${VP}/rest-api/SKILL.md`, line: 91 },
-    { rule: 'curl-auth-user', file: `${VP}/zoom-mcp/concepts/oauth-setup.md`, line: 122 },
+    { rule: 'generic-api-key', file: `${VP}/rest-api/SKILL.md`, line: 91, commit: '' },
+    { rule: 'curl-auth-user', file: `${VP}/zoom-mcp/concepts/oauth-setup.md`, line: 122, commit: '' },
   ]);
 });
