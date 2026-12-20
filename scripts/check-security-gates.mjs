@@ -16,7 +16,8 @@
 //     Dependency (dependency_audit) entries are reconciled by scripts/check-dependency-audit.mjs.
 //
 // FAILS on: missing base/per-type field, unknown evidenceType, invalid reachability enum,
-// blanket wildcard, duplicate id, expired entry, Critical/High not marked blocker, resolved
+// blanket wildcard, duplicate id, an expiry that is missing, not a real YYYY-MM-DD date, or past
+// (every entry, any evidenceType or status), Critical/High not marked blocker, resolved
 // without removalEvidence, a manual_static/semgrep/gitleaks path that no longer exists, a
 // gitleaks entry without a consistent exact expectedFindings inventory, a finding file not
 // OID-bound, a malformed containingFiles/historyOnlyFindings entry, and — with scanner
@@ -129,6 +130,17 @@ const isCalendarDate = (s) => {
   const d = new Date(`${s}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
 };
+
+// Expiry for EVERY entry, whatever its evidenceType or status: a real YYYY-MM-DD calendar date, valid
+// through that UTC day and expired from the next. Anything else fails closed, so a malformed value
+// (20270131, 'never', '2027-1-31') can never compare its way past the check. 9999-12-31 is a real date
+// and passes: a maximum-duration limit would be a separate owner policy, not this format rule.
+export function checkExpiry(f, today) {
+  const tag = f?.id || '<no-id>';
+  if (!isCalendarDate(today)) return [`${tag}: cannot evaluate expiry — reference date ${JSON.stringify(today) ?? 'undefined'} is not a real YYYY-MM-DD date`];
+  if (!isCalendarDate(f?.expiry)) return [`${tag}: expiry must be a real YYYY-MM-DD calendar date (got ${JSON.stringify(f?.expiry) ?? 'undefined'})`];
+  return f.expiry < today ? [`${tag}: entry expired (${f.expiry} < ${today})`] : [];
+}
 
 export function checkSemgrepExactEntries(entries, today) {
   const problems = [];
@@ -248,7 +260,7 @@ export function runGates() {
     if (f.path && WILDCARD.test(f.path)) problems.push(`${tag}: path '${f.path}' is a blanket/wildcard scope`);
     if (f.fingerprint && WILDCARD.test(f.fingerprint)) problems.push(`${tag}: wildcard fingerprint`);
     if (PATH_MUST_EXIST.has(et) && f.path && !existsSync(f.path)) problems.push(`${tag}: ${et} path '${f.path}' no longer exists`);
-    if (f.expiry && f.expiry < today) problems.push(`${tag}: entry expired (${f.expiry} < ${today})`);
+    problems.push(...checkExpiry(f, today));
     const sev = String(f.severity || '').toLowerCase();
     if (!['critical', 'high', 'medium', 'low'].includes(sev)) problems.push(`${tag}: invalid severity '${f.severity}'`);
     if ((sev === 'critical' || sev === 'high') && f.blocker !== true) problems.push(`${tag}: ${sev} finding must be "blocker": true`);
