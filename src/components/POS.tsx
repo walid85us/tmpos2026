@@ -57,14 +57,15 @@ const POINTS_VALUE_RATIO = 0.01;
 
 export const POS: React.FC = () => {
   const location = useLocation();
-  const { canAccess, session, setPosOperatorRole, effectiveRole, checkPermission, checkSubPermission, getPermissionLevel, supervisorRefundAuth, requestSupervisorRefundAuth, canExecutePosRefund, clearSupervisorRefundAuth } = useAccess();
+  const { canAccess, session, setPosOperatorRole, effectiveRole, checkPermission, checkSubPermission, getPermissionLevel, canExecutePosRefund } = useAccess();
   const { customers: sharedCustomers, addCustomer, updateCustomer, stockItems: sharedStockItems, addStockItem, updateStockItem: updateStockItemCtx, approvedStockItems, pendingStockItems, heldOrders, addHeldOrder, removeHeldOrder, suggestiveSalesItems, addSuggestiveSaleItem, removeSuggestiveSaleItem, draftCart, setDraftCart, clearDraftCart, completedOrders, addCompletedOrder, updateCompletedOrder, refundRecords, addRefundRecord, warrantyClaims, addWarrantyClaim, updateWarrantyClaim: updateWarrantyClaimCtx, posOperator, setPosOperator, pendingReplacements, removePendingReplacement, updateInvoice, addStockMovement } = useStoreLocalState();
   const derivedSuggestiveItems = approvedStockItems.filter(s => s.isSuggestiveSale).map(s => ({ id: s.id, name: s.name, price: s.price }));
   const OPERATOR_ROLE_MAP: Record<string, string> = { 'Manager': 'manager', 'Sales Associate': 'sales_staff', 'Technician': 'technician', 'Store Owner': 'store_owner' };
   const isOwnerOrManager = effectiveRole === 'system_owner' || effectiveRole === 'store_owner' || effectiveRole === 'manager';
   const hasInventoryPermission = checkPermission('inventory', 'manage');
   // POS refund authority (M5-GAP11-P5-R1), decided from current state every time it is asked. The
-  // operator's own authority opens a refund directly; otherwise a supervisor approves one refund request.
+  // operator's own authority opens a refund; supervisor refund approval is disabled until server-side
+  // refund authorization exists, so without it the till says so and offers nothing to approve.
   const refundOperatorKey = posOperator?.id ?? session?.user.id ?? null;
   const [refundRequestId, setRefundRequestId] = useState<string | null>(null);
   const refundRequestSeq = useRef(0);
@@ -74,14 +75,7 @@ export const POS: React.FC = () => {
     refundRequestSeq.current += 1;
     setRefundRequestId(`refund-${Date.now()}-${refundRequestSeq.current}`);
   };
-  const endRefundRequest = () => {
-    setRefundRequestId(null);
-    clearSupervisorRefundAuth();
-  };
-  // A change of operator at the till ends any supervisor approval, even if the same operator returns.
-  useEffect(() => {
-    clearSupervisorRefundAuth();
-  }, [refundOperatorKey, clearSupervisorRefundAuth]);
+  const endRefundRequest = () => setRefundRequestId(null);
   const canFileWarranty = checkPermission('warranties', 'create');
   const canProcessExpiredWarranty = checkSubPermission('process_expired_warranty');
   const canAddStock = checkPermission('inventory', 'create');
@@ -125,10 +119,7 @@ export const POS: React.FC = () => {
   const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(false);
   const [isPreviousOrdersOpen, setIsPreviousOrdersOpen] = useState(false);
   const [isPatternLockOpen, setIsPatternLockOpen] = useState(false);
-  const [isSupervisorAuthOpen, setIsSupervisorAuthOpen] = useState(false);
-  const [supervisorAuthPin, setSupervisorAuthPin] = useState('');
-  const [supervisorAuthTarget, setSupervisorAuthTarget] = useState<string>('');
-  const [supervisorAuthError, setSupervisorAuthError] = useState('');
+  const [isRefundAuthorityNoticeOpen, setIsRefundAuthorityNoticeOpen] = useState(false);
   const [isManufacturerModalOpen, setIsManufacturerModalOpen] = useState(false);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
@@ -191,10 +182,7 @@ export const POS: React.FC = () => {
     if (!refundSelectedOrder) return;
     // Re-decided at execution: a changed operator, role, Refunds level, grant, plan, tenant, request or
     // read-only mode denies here, whatever the screen was opened under.
-    if (!canExecutePosRefund({ operatorKey: refundOperatorKey, requestId: refundRequestId })) {
-      clearSupervisorRefundAuth();
-      return;
-    }
+    if (!canExecutePosRefund({ operatorKey: refundOperatorKey, requestId: refundRequestId })) return;
     addRefundRecord({
       id: `ref-${Date.now()}`,
       originalOrderId: refundSelectedOrder.id,
@@ -1171,12 +1159,9 @@ export const POS: React.FC = () => {
                     if (canProcessRefund) {
                       setIsRefundModalOpen(true);
                     } else {
-                      setIsSupervisorAuthOpen(true);
-                      setSupervisorAuthPin('');
-                      setSupervisorAuthTarget('');
-                      setSupervisorAuthError('');
+                      setIsRefundAuthorityNoticeOpen(true);
                     }
-                  }} className="bg-slate-100 hover:bg-slate-200 rounded-xl flex flex-col items-center justify-center gap-2 transition-all group" title={!canProcessRefund ? 'Supervisor authorization required for refunds' : ''}>
+                  }} className="bg-slate-100 hover:bg-slate-200 rounded-xl flex flex-col items-center justify-center gap-2 transition-all group" title={!canProcessRefund ? 'Refund authority required' : ''}>
                     <span className="material-symbols-outlined text-primary group-hover:scale-110 transition-transform">keyboard_return</span>
                     <span className="text-[10px] font-bold uppercase tracking-tighter">Refund</span>
                     {!canProcessRefund && !refundAuthorized && (
@@ -1713,7 +1698,7 @@ export const POS: React.FC = () => {
                         if (canProcessRefund) {
                           setIsPreviousOrdersOpen(false); setOrdersSelectedOrder(null); setIsRefundModalOpen(true); setRefundSearch(ordersSelectedOrder.invoiceNumber); setRefundSelectedOrder(ordersSelectedOrder); setRefundStep('detail');
                         } else {
-                          setIsSupervisorAuthOpen(true); setSupervisorAuthPin(''); setSupervisorAuthTarget(''); setSupervisorAuthError('');
+                          setIsRefundAuthorityNoticeOpen(true);
                         }
                       }} className="flex-1 py-3 bg-rose-50 text-rose-600 rounded-2xl font-black text-xs uppercase tracking-widest border border-rose-200 hover:bg-rose-100 transition-all flex items-center justify-center gap-2">
                         <span className="material-symbols-outlined text-sm">keyboard_return</span>Initiate Refund
@@ -2243,7 +2228,7 @@ export const POS: React.FC = () => {
                             <span>${refundTotal.toFixed(2)}</span>
                           </div>
                         </div>
-                        {!refundAuthorized && <p className="text-xs font-bold text-rose-600">Refund authorization is no longer valid. Ask a supervisor to authorize this refund again.</p>}
+                        {!refundAuthorized && <p className="text-xs font-bold text-rose-600">Refund authorization is no longer valid. Switch to an operator who can process refunds.</p>}
                         <button disabled={!refundReason || !refundAuthorized} onClick={() => processRefund(refundItemsList, refundTotal)} className="w-full py-5 bg-rose-500 text-white rounded-2xl font-black uppercase tracking-widest shadow-lg active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed">Process Refund</button>
                       </>
                     );
@@ -2771,57 +2756,25 @@ export const POS: React.FC = () => {
         </div>
       )}
 
-      {isSupervisorAuthOpen && (
+      {isRefundAuthorityNoticeOpen && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-[200] flex items-center justify-center p-6">
-          <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="bg-white rounded-3xl shadow-2xl w-full max-w-sm overflow-hidden">
+          <motion.div role="dialog" aria-modal="true" aria-labelledby="refund-authority-title" initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="bg-white rounded-3xl shadow-2xl w-full max-w-sm overflow-hidden">
             <div className="p-6 border-b border-slate-100">
               <div className="flex items-center gap-3">
                 <span className="material-symbols-outlined text-amber-500 text-2xl">admin_panel_settings</span>
                 <div>
-                  <h3 className="text-lg font-black text-primary">Supervisor Authorization</h3>
-                  <p className="text-xs text-slate-400">A supervisor must authorize this refund</p>
+                  <h3 id="refund-authority-title" className="text-lg font-black text-primary">Refund Authority Required</h3>
+                  <p className="text-xs text-slate-400">This operator cannot process refunds</p>
                 </div>
               </div>
             </div>
-            <div className="p-6 space-y-4">
-              <div>
-                <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1 block">Select Supervisor</label>
-                <select value={supervisorAuthTarget} onChange={(e) => { setSupervisorAuthTarget(e.target.value); setSupervisorAuthError(''); }} className="w-full border border-slate-200 rounded-xl px-4 py-3 text-sm font-bold focus:ring-secondary">
-                  <option value="">Choose...</option>
-                  <option value="store_owner">Store Owner</option>
-                  <option value="manager">Manager</option>
-                </select>
-              </div>
-              <div>
-                <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1 block">Supervisor PIN</label>
-                <input type="password" maxLength={4} value={supervisorAuthPin} onChange={(e) => { setSupervisorAuthPin(e.target.value.replace(/\D/g, '')); setSupervisorAuthError(''); }} className="w-full border border-slate-200 rounded-xl px-4 py-3 text-sm font-bold text-center tracking-[0.5em] focus:ring-secondary" placeholder="••••" />
-              </div>
-              {supervisorAuthError && <p className="text-xs text-red-500 font-bold">{supervisorAuthError}</p>}
-              {refundAuthorized && supervisorRefundAuth && (
-                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 flex items-center gap-2">
-                  <span className="material-symbols-outlined text-emerald-500 text-sm">check_circle</span>
-                  <p className="text-xs font-bold text-emerald-700">Authorized by {supervisorRefundAuth.supervisorName}</p>
-                </div>
-              )}
+            <div className="p-6">
+              <p className="text-sm text-slate-600">Supervisor refund approval is not available. Switch to an operator who can process refunds.</p>
             </div>
             <div className="p-6 pt-0 flex gap-3">
-              <button onClick={() => { setIsSupervisorAuthOpen(false); setSupervisorAuthPin(''); setSupervisorAuthTarget(''); setSupervisorAuthError(''); endRefundRequest(); }} className="flex-1 py-3 bg-slate-100 text-slate-600 rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-slate-200 transition-all">
-                Cancel
+              <button onClick={() => { setIsRefundAuthorityNoticeOpen(false); endRefundRequest(); }} className="flex-1 py-3 bg-slate-100 text-slate-600 rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-slate-200 transition-all">
+                Close
               </button>
-              {refundAuthorized ? (
-                <button onClick={() => { setIsSupervisorAuthOpen(false); setIsRefundModalOpen(true); }} className="flex-1 py-3 bg-primary text-white rounded-2xl font-black text-xs uppercase tracking-widest shadow-lg hover:bg-primary/90 transition-all">
-                  Proceed to Refund
-                </button>
-              ) : (
-                <button disabled={!supervisorAuthTarget || supervisorAuthPin.length !== 4} onClick={() => {
-                  const success = requestSupervisorRefundAuth(supervisorAuthTarget, supervisorAuthPin, { operatorKey: refundOperatorKey, requestId: refundRequestId });
-                  if (!success) {
-                    setSupervisorAuthError('Invalid PIN or insufficient authority');
-                  }
-                }} className="flex-1 py-3 bg-amber-500 text-white rounded-2xl font-black text-xs uppercase tracking-widest shadow-lg hover:bg-amber-600 transition-all disabled:opacity-40 disabled:cursor-not-allowed">
-                  Authorize
-                </button>
-              )}
             </div>
           </motion.div>
         </div>

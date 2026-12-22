@@ -25,7 +25,6 @@ import {
   decideSupervisorRefundApproval,
   decideTenantMoneyCapability,
   decideTenantSubPermission,
-  grantSupervisorRefundApproval,
   type PosRefundInput,
 } from '../context/tenantAccessDecisions';
 import { hasPlatformPermission } from '../owner/platformPermissionsConfig';
@@ -72,12 +71,11 @@ const store = (capability: 'approve_refunds' | 'approve_return') =>
 const platform = { family: 'platform', capability: 'approve_billing_actions', parentMinimum: PLATFORM_MONEY_PARENT_MINIMUM, enforcement: 'client-only' } as const;
 
 const MONEY_ACTION_ENTRY_POINTS: readonly Entry[] = [
-  // Store plane — POS refund (approve_refunds): the operator's own authority or one bound supervisor approval.
+  // Store plane — POS refund (approve_refunds): the operator's own authority only; supervisor refund approval is
+  // disabled until server-side refund authorization exists (I9).
   // The final Process Refund button is withheld once the refund is no longer authorized.
   { id: 'pos.refund.offer', file: POS, ...store('approve_refunds'), kind: 'presentation', offer: 'const canProcessRefund = canExecutePosRefund({',
     gates: { marker: 'disabled={!refundReason || !refundAuthorized}', count: 1 } },
-  { id: 'pos.refund.supervisor-approval', file: ACCESS, ...store('approve_refunds'), kind: 'execution',
-    guard: { handler: 'requestSupervisorRefundAuth', sink: 'setSupervisorRefundAuth(approval)', decision: ['!approval'] } },
   { id: 'pos.refund.execute', file: POS, ...store('approve_refunds'), kind: 'execution',
     guard: { handler: 'processRefund', sink: 'addRefundRecord(', decision: ['canExecutePosRefund('] } },
   // Store plane — return approval and rejection (approve_return).
@@ -107,6 +105,7 @@ const MONEY_ACTION_ENTRY_POINTS: readonly Entry[] = [
 
 /** The files that name a money capability or decision without being an entry point, and why. */
 const NON_ENTRY_FILES: Readonly<Record<string, string>> = {
+  [ACCESS]: 'the store context: exposes canExecutePosRefund to the POS, executes no money action',
   'src/authorization/moneyCapabilities.ts': 'the capability contract and built-in default grants',
   'src/context/accessConfig.ts': 'the store sub-permission catalog and built-in role grants',
   'src/context/tenantAccessDecisions.ts': 'the store decisions the entry points call',
@@ -181,7 +180,7 @@ function guardBeforeSink(file: string, guard: Guard): { guardAt: number; sinkAt:
 }
 
 /** The only calls a money handler may make before its guard: lookups and the decision itself, never a state change. */
-const PRE_GUARD_CALLS = /^(?:hasPlatformPermission|console\.warn|tenantRolesState\.find|grantSupervisorRefundApproval|posRefundInput)$/;
+const PRE_GUARD_CALLS = /^(?:hasPlatformPermission|console\.warn)$/;
 
 // --- the inventory ----------------------------------------------------------------------------------
 test('I1. every entry names exactly one canonical capability, in its own family, with the catalog parent minimum', () => {
@@ -203,7 +202,7 @@ test('I1. every entry names exactly one canonical capability, in its own family,
   const count = (cap: string, kind: string) => MONEY_ACTION_ENTRY_POINTS.filter((e) => e.capability === cap && e.kind === kind).length;
   assert.deepEqual(
     MONEY_CAPABILITIES.map((c) => [c.id, count(c.id, 'presentation'), count(c.id, 'execution')]),
-    [['approve_refunds', 1, 2], ['approve_return', 1, 1], ['approve_billing_actions', 2, 6]],
+    [['approve_refunds', 1, 1], ['approve_return', 1, 1], ['approve_billing_actions', 2, 6]],
   );
 });
 
@@ -226,8 +225,6 @@ test('I3. every execution handler re-decides its capability in a guard that retu
     // No entry relies on a level alone: the guard is the capability decision, never a level comparison.
     assert.doesNotMatch(condition, /checkPermission\(|getPermissionLevel\(|meetsFamilyLevel\(|platformPermissionMeets\(/, `${e.id}: ${condition}`);
   }
-  // The approval step's guard variable is the approve_refunds decision itself.
-  assert.match(namedHandler(sourceOf(ACCESS), 'requestSupervisorRefundAuth').getText(), /const approval = grantSupervisorRefundApproval\(/);
 });
 
 test('I4. store and platform capabilities cannot stand in for each other', () => {
@@ -261,21 +258,19 @@ test('I5. a level alone never grants a money action, and the platform System Own
   const pos = (effectiveRole: string): PosRefundInput => ({
     hasSession: true, effectiveRole, roles, tenant, userId: 'u', operatorKey: 'op', requestId: 'r', writeBlocked: false,
   });
-  assert.equal(decidePosRefundExecution(pos('custom_full'), null), false, 'Refunds Full + Process Refunds, no grant');
-  assert.equal(decidePosRefundExecution(pos('manager'), null), true, 'control: the manager\'s explicit grant');
+  assert.equal(decidePosRefundExecution(pos('custom_full')), false, 'Refunds Full + Process Refunds, no grant');
+  assert.equal(decidePosRefundExecution(pos('manager')), true, 'control: the manager\'s explicit grant');
   // A read-only or suspended tenant takes no money action, whatever the grant.
   for (const status of ['read_only', 'suspended']) {
-    assert.equal(decidePosRefundExecution({ ...pos('manager'), tenant: { ...tenant, status } }, null), false, status);
+    assert.equal(decidePosRefundExecution({ ...pos('manager'), tenant: { ...tenant, status } }), false, status);
     assert.equal(decideTenantMoneyCapability({ hasSession: true, tenant: { ...tenant, status }, roleConfig: { ...full, subPermissions: { approve_return: true } } }, 'approve_return'), false, status);
   }
-  // System Owner has no store role: no refund as operator, no approval as supervisor.
-  assert.equal(decidePosRefundExecution(pos('system_owner'), null), false);
+  // System Owner has no store role: no refund as operator, no refund-approval capability as supervisor.
+  assert.equal(decidePosRefundExecution(pos('system_owner')), false);
   assert.equal(decideSupervisorRefundApproval(pos('manager'), 'system_owner'), false);
-  assert.equal(grantSupervisorRefundApproval(pos('sales_staff'), 'system_owner', 'System Owner'), null);
-  assert.ok(grantSupervisorRefundApproval(pos('sales_staff'), 'manager', 'Manager'), 'control: a store supervisor');
   // Statically: no owner-role shortcut in any store money decision.
   const sf = sourceOf('src/context/tenantAccessDecisions.ts');
-  for (const name of ['decideTenantMoneyCapability', 'decideSupervisorRefundApproval', 'posRefundOperator', 'grantSupervisorRefundApproval', 'decidePosRefundExecution']) {
+  for (const name of ['decideTenantMoneyCapability', 'decideSupervisorRefundApproval', 'posRefundOperator', 'decidePosRefundExecution']) {
     const decl = sf.statements.find((s) => ts.isFunctionDeclaration(s) && s.name?.text === name);
     assert.ok(decl, name);
     assert.doesNotMatch(decl!.getText(sf), /isOwnerRole|'system_owner'|'store_owner'/, name);
@@ -323,28 +318,31 @@ test('I8. every swept money state change (POS refund record, billing credit note
   }
 });
 
-test('I9. a supervisor approval ends when an input it was decided on changes, and is not revived by changing it back', () => {
-  // The effect's dependency list and the call it makes, read from the syntax tree.
-  const effects = (file: string) => {
-    const sf = sourceOf(file);
-    const out: { body: string; deps: string }[] = [];
-    const visit = (n: ts.Node) => {
-      if (ts.isCallExpression(n) && n.expression.getText(sf) === 'useEffect' && n.arguments.length === 2) {
-        out.push({ body: n.arguments[0].getText(sf), deps: n.arguments[1].getText(sf) });
-      }
-      ts.forEachChild(n, visit);
-    };
-    visit(sf);
-    return out;
+test('I9. supervisor refund approval stays disabled until server-side refund authorization exists', () => {
+  // No approval state, API, binding or PIN entry is left in the store plane.
+  const plane = [ACCESS, POS, 'src/context/tenantAccessDecisions.ts'].map(read).join('\n');
+  for (const name of ['requestSupervisorRefundAuth', 'clearSupervisorRefundAuth', 'supervisorRefundAuth', 'SupervisorRefundApproval', 'grantSupervisorRefundApproval', 'supervisorAuthPin']) {
+    assert.doesNotMatch(plane, new RegExp(`\\b${name}\\b`), name);
+  }
+  // No literal is compared in either direction (=== and !==) in the store context or its decisions — the
+  // shape the Semgrep hardcoded-pin rule misses. POS.tsx keeps its separately tracked PIN exception.
+  for (const file of [ACCESS, 'src/context/tenantAccessDecisions.ts']) {
+    assert.doesNotMatch(read(file), /[!=]==\s*['"`]\d{3,}['"`]|['"`]\d{3,}['"`]\s*[!=]==/, file);
+  }
+  // An approval left in memory is not an input: execution decides the operator's own authority only.
+  const tenant = { id: 't', plan: 'advanced' };
+  const roles = tenantRoles as unknown as EmployeeRole[];
+  const pos = (effectiveRole: string): PosRefundInput => ({
+    hasSession: true, effectiveRole, roles, tenant, userId: 'u', operatorKey: 'op', requestId: 'r', writeBlocked: false,
+  });
+  const stale = {
+    supervisorRoleId: 'manager', supervisorName: 'Manager', userId: 'u', operatorKey: 'op', operatorRole: 'sales_staff',
+    requestId: 'r', tenantId: 't', plan: 'advanced', supervisorConfig: roles.find((r) => r.id === 'manager'),
   };
-  // POS: a change of operator at the till (two operators can share a role).
-  assert.ok(effects(POS).some((e) => /clearSupervisorRefundAuth\(\)/.test(e.body) && /\brefundOperatorKey\b/.test(e.deps)), 'POS clears the approval when the operator changes');
-  // AccessContext: the user, the effective role, the tenant, its plan and status, and read-only mode —
-  // each its own dependency, never a joined key two different contexts could share.
-  const clearing = effects(ACCESS).filter((e) => /setSupervisorRefundAuth\(null\)/.test(e.body));
-  assert.equal(clearing.length, 1, 'AccessContext has one approval-clearing effect');
-  const deps = clearing[0].deps.replace(/^\[|\]$/g, '').split(',').map((d) => d.trim());
-  assert.deepEqual([...deps].sort(), ['effectiveRole', 'isWriteBlocked', 'session?.user.id', 'tenant?.id', 'tenant?.plan', 'tenant?.status']);
+  const withStale = decidePosRefundExecution as (input: PosRefundInput, approval: unknown) => boolean;
+  assert.equal(decideSupervisorRefundApproval(pos('sales_staff'), 'manager'), true, 'control: the manager holds the grant');
+  assert.equal(withStale(pos('sales_staff'), stale), false, 'a matching earlier approval is ignored');
+  assert.equal(withStale(pos('manager'), stale), true, 'control: own authority');
 });
 
 test('I7. the inventory is complete: every shipped file naming a money capability or decision is an entry or a listed non-entry', () => {

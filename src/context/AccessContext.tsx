@@ -9,10 +9,8 @@ import {
   decidePosRefundExecution,
   decideTenantPermission,
   decideTenantSubPermission,
-  grantSupervisorRefundApproval,
   tenantPermissionLevel,
   type PosRefundInput,
-  type SupervisorRefundApproval,
   type TenantDecisionInput,
 } from './tenantAccessDecisions';
 import { EmployeeRole, PermissionLevel } from '../types';
@@ -124,11 +122,10 @@ interface AccessContextType {
   checkPermission: (domain: string, requiredLevel: PermissionLevel) => boolean;
   checkSubPermission: (actionId: string) => boolean;
   updateTenantRoleSubPermission: (roleId: string, actionId: string, granted: boolean) => void;
-  supervisorRefundAuth: SupervisorRefundApproval | null;
-  requestSupervisorRefundAuth: (supervisorId: string, pin: string, request: PosRefundRequest) => boolean;
-  /** Whether the POS may execute this refund now, re-decided from current state (M5-GAP11-P5-R1). */
+  /** Whether the POS may execute this refund now, re-decided from current state (M5-GAP11-P5-R1): the
+   * operator's own authority only. Supervisor refund approval is disabled until server-side refund
+   * authorization exists. */
   canExecutePosRefund: (request: PosRefundRequest) => boolean;
-  clearSupervisorRefundAuth: () => void;
 }
 
 /** The POS refund a decision is for: the active operator and the open refund request, if any. */
@@ -157,7 +154,6 @@ export const AccessProvider: React.FC<{ children: ReactNode }> = ({ children }) 
   const [previewSession, setPreviewSession] = useState<Session | null>(null);
   const [previewTenant, setPreviewTenant] = useState<Tenant | null>(null);
   const [posOperatorRole, setPosOperatorRole] = useState<string | null>(null);
-  const [supervisorRefundAuth, setSupervisorRefundAuth] = useState<SupervisorRefundApproval | null>(null);
 
   // Phase 1.6 M8 — PRIVATE, non-authoritative observer ref (NOT React state, NOT in the
   // provider value). Holds the latest dormant Supabase awareness record for DEV-only
@@ -471,34 +467,8 @@ export const AccessProvider: React.FC<{ children: ReactNode }> = ({ children }) 
     writeBlocked: isWriteBlocked,
   });
 
-  const requestSupervisorRefundAuth = (supervisorId: string, pin: string, request: PosRefundRequest): boolean => {
-    if (pin !== '1234') return false;
-    const supervisorRole = tenantRolesState.find(r => r.id === supervisorId);
-    if (!supervisorRole) return false;
-    // The same refund-approval capability checkSubPermission('approve_refunds') decides: plan, the
-    // Refunds parent-module minimum, and the explicit grant (exactly true). No level grants it. The
-    // approval is bound to this request, operator and supervisor configuration (M5-GAP11-P5-R1).
-    const names: Record<string, string> = { store_owner: 'Store Owner', manager: 'Manager' };
-    const approval = grantSupervisorRefundApproval(posRefundInput(request), supervisorId, names[supervisorId] || supervisorRole.name);
-    if (!approval) return false;
-    setSupervisorRefundAuth(approval);
-    return true;
-  };
-
   const canExecutePosRefund = (request: PosRefundRequest): boolean =>
-    decidePosRefundExecution(posRefundInput(request), supervisorRefundAuth);
-
-  const clearSupervisorRefundAuth = useCallback(() => {
-    setSupervisorRefundAuth(null);
-  }, []);
-
-  // An approval never outlives what it was decided on, even when that input is changed back: a
-  // change of the signed-in user, the effective role, the tenant, its plan or status, or read-only
-  // mode ends it. (decidePosRefundExecution already refuses a mismatch in the same render.) Each input
-  // is its own dependency, so no two different contexts can compare equal.
-  useEffect(() => {
-    setSupervisorRefundAuth(null);
-  }, [session?.user.id, effectiveRole, tenant?.id, tenant?.plan, tenant?.status, isWriteBlocked]);
+    decidePosRefundExecution(posRefundInput(request));
 
   return (
     <AccessContext.Provider value={{
@@ -513,11 +483,11 @@ export const AccessProvider: React.FC<{ children: ReactNode }> = ({ children }) 
       isDevSession,
       isWriteBlocked,
       enablePreviewMode: () => setIsPreviewModeEnabled(true),
-      disablePreviewMode: () => { setIsPreviewModeEnabled(false); setIsDevSession(false); setPosOperatorRole(null); setSupervisorRefundAuth(null); },
+      disablePreviewMode: () => { setIsPreviewModeEnabled(false); setIsDevSession(false); setPosOperatorRole(null); },
       disableWriteBlock: () => setIsPreviewModeEnabled(false),
       activateDevSession: () => setIsDevSession(true),
-      deactivateDevSession: () => { setIsDevSession(false); setIsPreviewModeEnabled(false); setPosOperatorRole(null); setSupervisorRefundAuth(null); },
-      setPreviewSession: (s: Session) => { setPreviewSession(s); setPosOperatorRole(null); setSupervisorRefundAuth(null); },
+      deactivateDevSession: () => { setIsDevSession(false); setIsPreviewModeEnabled(false); setPosOperatorRole(null); },
+      setPreviewSession: (s: Session) => { setPreviewSession(s); setPosOperatorRole(null); },
       setPreviewTenant,
       getAvailableRoles,
       addPlatformRole,
@@ -534,10 +504,7 @@ export const AccessProvider: React.FC<{ children: ReactNode }> = ({ children }) 
       checkPermission,
       checkSubPermission,
       updateTenantRoleSubPermission,
-      supervisorRefundAuth,
-      requestSupervisorRefundAuth,
-      canExecutePosRefund,
-      clearSupervisorRefundAuth
+      canExecutePosRefund
     }}>
       {children}
     </AccessContext.Provider>

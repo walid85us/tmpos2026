@@ -27,23 +27,6 @@
   },
   "findings": [
     {
-      "id": "TMPOS-HARDCODED-PIN-ACCESSCONTEXT",
-      "evidenceType": "manual_static",
-      "scanner": "manual",
-      "rule": "hardcoded-pin",
-      "path": "src/context/AccessContext.tsx",
-      "fingerprint": "hardcred:refund-pin-1234:accesscontext",
-      "severity": "high",
-      "blocker": true,
-      "gate": "G-HARDCRED",
-      "milestone": "M5",
-      "rationale": "Hardcoded refund PIN '1234' in the client authorization path. The Semgrep hardcoded-pin rule fires on POS.tsx but not this comparison shape, so tracked as manual_static.",
-      "compensatingControl": "Mock/DEV client-authoritative SPA; no real money movement wired.",
-      "removalCriterion": "M5 server-side refund/operator authorization; all hardcoded PIN instances removed.",
-      "expiry": "2027-01-31",
-      "status": "open"
-    },
-    {
       "id": "TMPOS-HARDCODED-PIN-POS",
       "evidenceType": "semgrep",
       "scanner": "semgrep",
@@ -72,9 +55,9 @@
       "gate": "G-CLIENTAUTH",
       "milestone": "M5",
       "rationale": "Authorization derived client-side from a Firestore user doc role + sessionStorage. Known architectural gap; the whole point of Phase 4.",
-      "compensatingControl": "Fail-closed Firestore rules (proven by the M2 emulator suite 41/41) prevent client mutation of the role field.",
+      "compensatingControl": "Repository Firestore evidence (CI): the repository firestore.rules is fail-closed: a client may only read its own users/{uid} document and cannot create, update or delete it, so it cannot write the role field; the Firestore emulator suite passes 41/41 against this repository ruleset in CI (main run 50803336954). Server source search (limited): a pattern search of non-test server/ code found no route that reads a client-supplied role, entitlement, plan or status from a request body, query or header; this is a search, not a test, and proves no runtime behaviour. Hosted rules (unverified): the Firestore ruleset deployed to the hosted project has not been verified against the repository ruleset, so neither item above covers it. Production stays blocked under G-CLIENTAUTH.",
       "removalCriterion": "M5 server-derived authorization is source of truth; no server decision depends on client-supplied role/entitlement/status.",
-      "expiry": "2027-01-31",
+      "expiry": "2027-03-31",
       "status": "open"
     },
     {

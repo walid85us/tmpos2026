@@ -52,7 +52,7 @@ const existing = (role: string) => ({ exists: () => true, data: () => ({ role, n
 const missing = () => ({ exists: () => false, data: () => ({}) });
 
 // Captures the live context value so tests can call its functions directly
-// (checkPermission/checkSubPermission/canAccess/requestSupervisorRefundAuth
+// (checkPermission/checkSubPermission/canAccess/canExecutePosRefund
 // are not otherwise reachable from plain DOM assertions).
 let ctx: ReturnType<typeof useAccess> | null = null;
 function CaptureCtx() {
@@ -271,29 +271,18 @@ describe('AccessProvider (Firebase-boundary render behavior)', () => {
     }
   });
 
-  it('21. requestSupervisorRefundAuth is the one refund-approval capability: explicit grant exactly true, a session, the plan (M5-GAP11-P5)', async () => {
-    render(<AccessProvider><CaptureCtx /></AccessProvider>);
-    // No session: the converged capability denies (checkSubPermission always required one).
-    expect(ctx!.requestSupervisorRefundAuth('store_owner', '1234', TILL)).toBe(false);
+  it('21. supervisor refund approval is disabled: the context offers no approval, no PIN entry and nothing to clear', async () => {
     getDoc.mockResolvedValue(existing('sales_staff'));
+    render(<AccessProvider><CaptureCtx /></AccessProvider>);
     await fireAuth({ uid: 'u-sup', email: 'sup@synthetic.test' });
-    expect(ctx!.requestSupervisorRefundAuth('store_owner', '1234', TILL)).toBe(true); // control: store_owner's explicit default grant
-    act(() => { ctx!.clearSupervisorRefundAuth(); });
-    expect(ctx!.requestSupervisorRefundAuth('manager', '1234', TILL)).toBe(true); // control: present and exactly true
-    act(() => { ctx!.clearSupervisorRefundAuth(); });
-    expect(ctx!.requestSupervisorRefundAuth('manager', '0000', TILL)).toBe(false); // the PIN still gates first
-
-    act(() => { ctx!.updateTenantRoleSubPermission('manager', 'approve_refunds', 'not-a-boolean' as unknown as boolean); });
-    expect(ctx!.requestSupervisorRefundAuth('manager', '1234', TILL)).toBe(false); // malformed: denied
-    act(() => { ctx!.updateTenantRoleSubPermission('manager', 'approve_refunds', false); });
-    expect(ctx!.requestSupervisorRefundAuth('manager', '1234', TILL)).toBe(false); // owner revoke is honoured
-    act(() => { ctx!.updateTenantRoleSubPermission('manager', 'approve_refunds', true); });
-    // Refunds lowered to Create, grant kept: the capability's gate is the catalog minimum (Refunds View),
-    // so both refund-approval forms answer the same — the supervisor check and checkSubPermission.
-    act(() => { ctx!.updateTenantRole('manager', { refunds: 'create' } as Record<string, PermissionLevel>); });
-    expect(ctx!.requestSupervisorRefundAuth('manager', '1234', TILL)).toBe(true);
-    act(() => { ctx!.updateTenantRole('manager', { refunds: 'none' } as Record<string, PermissionLevel>); });
-    expect(ctx!.requestSupervisorRefundAuth('manager', '1234', TILL)).toBe(false); // parent-module minimum still denies
+    for (const removed of ['requestSupervisorRefundAuth', 'supervisorRefundAuth', 'clearSupervisorRefundAuth']) {
+      expect(ctx).not.toHaveProperty(removed);
+    }
+    expect(ctx!.canExecutePosRefund(TILL)).toBe(false); // a Sales Associate has no own authority
+    // The manager keeps the approve_refunds grant; it decides only the manager's own refunds as operator.
+    act(() => { ctx!.setPosOperatorRole('manager'); });
+    expect(ctx!.checkSubPermission('approve_refunds')).toBe(true); // control: the grant is unchanged
+    expect(ctx!.canExecutePosRefund(TILL)).toBe(true); // control: own authority
   });
 
   it('22. canAccess: System Owner denies an unknown/empty feature (F5) (controls: a real platform nav feature and a navigation-only placeholder both true)', async () => {
@@ -378,7 +367,6 @@ describe('AccessProvider — POS operator switch onto edited and custom roles (M
     expect(ctx!.checkPermission('inventory', 'manage')).toBe(true);
     act(() => { ctx!.updateTenantRoleSubPermission('custom_counter', 'approve_return', true); });
     expect(ctx!.checkSubPermission('approve_return')).toBe(true);
-    expect(ctx!.requestSupervisorRefundAuth('custom_counter', '1234', TILL)).toBe(false); // no refund grant
     // A custom role named like a built-in or platform role gets its own id: it never shares or shadows
     // that role's levels and money grants.
     act(() => { ctx!.addTenantRole({ id: 'manager', name: 'Manager', permissions: { refunds: 'full' }, subPermissions: {} }); });
@@ -390,18 +378,11 @@ describe('AccessProvider — POS operator switch onto edited and custom roles (M
     act(() => { ctx!.updateTenantRoleSubPermission('manager_2', 'approve_refunds', false); });
     expect(ctx!.tenantRolesState.find((r) => r.id === 'manager')!.subPermissions!.approve_refunds).toBe(true); // the built-in manager keeps its grant
     expect(ctx!.tenantRolesState.find((r) => r.id === 'manager_2')!.subPermissions!.approve_refunds).toBe(false);
-    expect(ctx!.requestSupervisorRefundAuth('system_owner', '1234', TILL)).toBe(false); // still no store role with that id
   });
 });
 
 describe('AccessProvider — POS refund execution is re-decided from current state (M5-GAP11-P5-R1)', () => {
   const req = (operatorKey: string, requestId: string | null) => ({ operatorKey, requestId });
-  // The approval is React state: commit it before the next decision reads it.
-  const approve = (supervisorId: string, request: { operatorKey: string; requestId: string | null }) => {
-    let ok = false;
-    act(() => { ok = ctx!.requestSupervisorRefundAuth(supervisorId, '1234', request); });
-    return ok;
-  };
 
   it('26. the operator\'s own authority: Process Refunds plus the explicit approve_refunds grant, Refunds at View, never in read-only mode', async () => {
     getDoc.mockResolvedValue(existing('sales_staff'));
@@ -438,56 +419,30 @@ describe('AccessProvider — POS refund execution is re-decided from current sta
     expect(ctx!.canExecutePosRefund(req('op-9', null))).toBe(true);
   });
 
-  it('27. a supervisor approval covers one request under one operator, and does not survive a grant, level, operator or read-only change', async () => {
+  it('27. no supervisor approval reaches execution: an operator without own authority is denied for every request, and an earlier authorized request does not carry over', async () => {
     getDoc.mockResolvedValue(existing('sales_staff'));
     render(<AccessProvider><CaptureCtx /></AccessProvider>);
     await fireAuth({ uid: 'u-till2', email: 'till2@synthetic.test' });
-    // Mike (op-2) and Dana (op-4) are both Sales Associates: the same role, different operators.
-    expect(approve('manager', req('op-2', null))).toBe(false); // no request, no approval
-    expect(approve('manager', req('op-2', 'req-A'))).toBe(true);
-    expect(ctx!.canExecutePosRefund(req('op-2', 'req-A'))).toBe(true); // control
-    expect(ctx!.canExecutePosRefund(req('op-2', 'req-B'))).toBe(false); // another request
-    expect(ctx!.canExecutePosRefund(req('op-2', null))).toBe(false);
-    expect(ctx!.canExecutePosRefund(req('op-4', 'req-A'))).toBe(false); // operator changed, same role
-    act(() => { ctx!.setPosOperatorRole('technician'); });
-    expect(ctx!.canExecutePosRefund(req('op-2', 'req-A'))).toBe(false); // operator role changed
+    // Mike (op-2) and Dana (op-4) are Sales Associates; the store owner and the manager hold the refund grant.
+    for (const operatorKey of ['op-2', 'op-4']) for (const requestId of [null, 'req-A']) {
+      expect(ctx!.canExecutePosRefund(req(operatorKey, requestId))).toBe(false);
+    }
+    // req-A is authorized while a manager operates the till; back with a Sales Associate it is denied:
+    // nothing from the earlier decision is kept.
+    act(() => { ctx!.setPosOperatorRole('manager'); });
+    expect(ctx!.canExecutePosRefund(req('op-1', 'req-A'))).toBe(true); // control
     act(() => { ctx!.setPosOperatorRole(null); });
-    expect(ctx!.canExecutePosRefund(req('op-2', 'req-A'))).toBe(false); // changing it back does not revive it
-    // A fresh approval under the new operator succeeds.
-    expect(approve('manager', req('op-4', 'req-C'))).toBe(true);
-    expect(ctx!.canExecutePosRefund(req('op-4', 'req-C'))).toBe(true);
-    expect(ctx!.canExecutePosRefund(req('op-2', 'req-A'))).toBe(false); // the earlier approval was replaced
-    // An unrelated role edit keeps it; revoking the supervisor's grant voids it, and re-granting does not revive it.
-    act(() => { ctx!.updateTenantRole('technician', { repairs: 'edit' } as Record<string, PermissionLevel>); });
-    expect(ctx!.canExecutePosRefund(req('op-4', 'req-C'))).toBe(true);
-    act(() => { ctx!.updateTenantRoleSubPermission('manager', 'approve_refunds', false); });
-    expect(ctx!.canExecutePosRefund(req('op-4', 'req-C'))).toBe(false);
-    act(() => { ctx!.updateTenantRoleSubPermission('manager', 'approve_refunds', true); });
-    expect(ctx!.canExecutePosRefund(req('op-4', 'req-C'))).toBe(false);
-    // A Refunds level change voids an approval even when the new level still meets View.
-    expect(approve('manager', req('op-4', 'req-D'))).toBe(true);
-    act(() => { ctx!.updateTenantRole('manager', { refunds: 'view' } as Record<string, PermissionLevel>); });
-    expect(ctx!.canExecutePosRefund(req('op-4', 'req-D'))).toBe(false);
-    expect(approve('manager', req('op-4', 'req-E'))).toBe(true); // View + grant still approves
-    act(() => { ctx!.enablePreviewMode(); });
-    expect(ctx!.canExecutePosRefund(req('op-4', 'req-E'))).toBe(false); // read-only denies execution
-    expect(approve('manager', req('op-4', 'req-F'))).toBe(false); // and approval
-    act(() => { ctx!.disableWriteBlock(); });
-    expect(ctx!.canExecutePosRefund(req('op-4', 'req-E'))).toBe(false); // leaving read-only does not revive it
-    expect(approve('manager', req('op-4', 'req-H'))).toBe(true);
-    act(() => { ctx!.clearSupervisorRefundAuth(); });
-    expect(ctx!.canExecutePosRefund(req('op-4', 'req-H'))).toBe(false); // cleared
-    expect(approve('system_owner', req('op-4', 'req-G'))).toBe(false); // no store role
+    expect(ctx!.canExecutePosRefund(req('op-1', 'req-A'))).toBe(false);
+    expect(ctx!.canExecutePosRefund(req('op-2', 'req-A'))).toBe(false);
   });
 
-  it('28. the platform System Owner has no store refund authority, as operator or as supervisor', async () => {
+  it('28. the platform System Owner has no store refund authority', async () => {
     getDoc.mockResolvedValue(existing('system_owner'));
     render(<AccessProvider><CaptureCtx /></AccessProvider>);
     await fireAuth({ uid: 'u-sysown', email: 'sysown@synthetic.test' });
     expect(ctx!.session?.userType).toBe('platform');
     expect(ctx!.checkSubPermission('process_refunds')).toBe(true); // the non-money owner shortcut this path no longer relies on
     expect(ctx!.canExecutePosRefund(req('u-sysown', null))).toBe(false);
-    expect(approve('manager', req('u-sysown', 'req-S'))).toBe(false); // no tenant
     expect(ctx!.canExecutePosRefund(req('u-sysown', 'req-S'))).toBe(false);
   });
 
@@ -498,7 +453,7 @@ describe('AccessProvider — POS refund execution is re-decided from current sta
   const previewSession = (id: string, userType: 'tenant' | 'platform', role: string) =>
     ({ user: { id, name: 'Synthetic', email: `${id}@synthetic.test` }, userType, role, status: 'active' }) as Parameters<NonNullable<typeof ctx>['setPreviewSession']>[0];
 
-  it('30. an approval is bound to the tenant and plan; a read-only or suspended tenant takes no money action; a System Owner in a store context has none', async () => {
+  it('30. a read-only or suspended tenant takes no money action; a System Owner in a store context has none', async () => {
     getDoc.mockResolvedValue(existing('sales_staff'));
     render(<AccessProvider><CaptureCtx /></AccessProvider>);
     await fireAuth({ uid: 'u-till3', email: 'till3@synthetic.test' });
@@ -508,17 +463,8 @@ describe('AccessProvider — POS refund execution is re-decided from current sta
       ctx!.setPreviewTenant(previewTenant());
     });
     expect(ctx!.tenant?.id).toBe('t-r1'); // control: the preview store context is active
-    expect(approve('manager', req('op-2', 'req-P'))).toBe(true);
-    expect(ctx!.canExecutePosRefund(req('op-2', 'req-P'))).toBe(true); // control
-    act(() => { ctx!.setPreviewTenant(previewTenant({ plan: 'growth' })); });
-    expect(ctx!.canExecutePosRefund(req('op-2', 'req-P'))).toBe(false); // plan changed
-    act(() => { ctx!.setPreviewTenant(previewTenant()); });
-    expect(ctx!.canExecutePosRefund(req('op-2', 'req-P'))).toBe(false); // changing it back does not revive it
-    expect(approve('manager', req('op-2', 'req-Q'))).toBe(true);
-    act(() => { ctx!.setPreviewTenant(previewTenant({ id: 't-other' })); });
-    expect(ctx!.canExecutePosRefund(req('op-2', 'req-Q'))).toBe(false); // another tenant
+    expect(ctx!.canExecutePosRefund(req('op-2', 'req-P'))).toBe(false); // a Sales Associate: no own authority
     // Read-only and suspended tenants: no money action, even with the write block off.
-    act(() => { ctx!.setPreviewTenant(previewTenant()); });
     act(() => { ctx!.setPosOperatorRole('manager'); });
     expect(ctx!.canExecutePosRefund(req('op-1', null))).toBe(true); // control: the manager's own authority
     expect(ctx!.checkSubPermission('approve_return')).toBe(true); // control
@@ -528,9 +474,8 @@ describe('AccessProvider — POS refund execution is re-decided from current sta
       expect(ctx!.canExecutePosRefund(req('op-1', null))).toBe(false);
       expect(ctx!.checkSubPermission('approve_refunds')).toBe(false);
       expect(ctx!.checkSubPermission('approve_return')).toBe(false);
-      expect(approve('manager', req('op-1', `req-${status}`))).toBe(false);
     }
-    // The platform System Owner in a store context still has no store role: no refund, no approval.
+    // The platform System Owner in a store context still has no store role: no refund.
     act(() => {
       ctx!.setPreviewSession(previewSession('u-own', 'platform', 'system_owner'));
       ctx!.setPreviewTenant(previewTenant());
@@ -538,7 +483,6 @@ describe('AccessProvider — POS refund execution is re-decided from current sta
     expect(ctx!.tenant?.id).toBe('t-r1'); // control: a tenant is present
     expect(ctx!.effectiveRole).toBe('system_owner');
     expect(ctx!.canExecutePosRefund(req('u-own', null))).toBe(false);
-    expect(approve('manager', req('u-own', 'req-S2'))).toBe(false);
   });
 });
 

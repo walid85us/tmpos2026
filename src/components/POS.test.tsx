@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import POS, { QUICK_ADD_STOCK_DEFAULTS } from './POS';
 
@@ -44,13 +44,16 @@ vi.mock('../context/StoreLocalState', async (importOriginal) => ({
 }));
 let refundAllowed = true;
 const canExecutePosRefund = vi.fn((_request: { operatorKey: string | null; requestId: string | null }) => refundAllowed);
-const clearSupervisorRefundAuth = vi.fn();
+// Left in memory from before supervisor refund approval was disabled: an approval for this till and an
+// approver that would grant. The POS must use neither; canExecutePosRefund alone decides.
+const staleApproval = { supervisorRoleId: 'manager', supervisorName: 'Manager', userId: 'u-pos', operatorKey: 'u-pos', operatorRole: 'manager', requestId: 'refund-stale', tenantId: 't', plan: 'advanced' };
+const staleApprover = vi.fn(() => true);
 const accessValue = {
   canAccess: () => true,
   session: { user: { id: 'u-pos', name: 'Till User', email: 'till@synthetic.test' }, userType: 'tenant', role: 'manager', status: 'active' },
   setPosOperatorRole: vi.fn(), effectiveRole: 'manager',
   checkPermission: () => true, checkSubPermission: () => true, getPermissionLevel: () => 'full',
-  supervisorRefundAuth: null, requestSupervisorRefundAuth: vi.fn(() => false), canExecutePosRefund, clearSupervisorRefundAuth,
+  supervisorRefundAuth: staleApproval, requestSupervisorRefundAuth: staleApprover, canExecutePosRefund,
 };
 vi.mock('../context/AccessContext', () => ({ useAccess: () => accessValue }));
 
@@ -69,7 +72,7 @@ describe('POS refund is decided again when it executes (M5-GAP11-P5-R1)', () => 
     refundAllowed = true;
     addRefundRecord.mockClear();
     canExecutePosRefund.mockClear();
-    clearSupervisorRefundAuth.mockClear();
+    staleApprover.mockClear();
   });
 
   it('records the refund while it is authorized, deciding on the open refund request (control)', () => {
@@ -85,14 +88,13 @@ describe('POS refund is decided again when it executes (M5-GAP11-P5-R1)', () => 
     expect(request.operatorKey).toBe('u-pos');
   });
 
-  it('records nothing when the authorization is gone at execution, and ends the approval', () => {
+  it('records nothing when the authorization is gone at execution, with an earlier approval still in memory', () => {
     reachConfirmation();
     fireEvent.change(screen.getByDisplayValue('Select reason...'), { target: { value: 'Defective product' } });
     refundAllowed = false; // revoked after the screen last rendered
-    clearSupervisorRefundAuth.mockClear(); // the mount effect already cleared once; count only the click
     fireEvent.click(screen.getByRole('button', { name: 'Process Refund' }));
     expect(addRefundRecord).not.toHaveBeenCalled();
-    expect(clearSupervisorRefundAuth).toHaveBeenCalledTimes(1);
+    expect(staleApprover).not.toHaveBeenCalled();
   });
 
   it('withholds Process Refund and says why once the refund is no longer authorized', () => {
@@ -100,6 +102,30 @@ describe('POS refund is decided again when it executes (M5-GAP11-P5-R1)', () => 
     refundAllowed = false;
     fireEvent.change(screen.getByDisplayValue('Select reason...'), { target: { value: 'Defective product' } }); // re-renders
     expect(screen.getByRole('button', { name: 'Process Refund' })).toBeDisabled();
-    expect(screen.getByText(/Refund authorization is no longer valid/)).toBeInTheDocument();
+    expect(screen.getByText('Refund authorization is no longer valid. Switch to an operator who can process refunds.')).toBeInTheDocument();
+  });
+
+  /** The notice an operator without refund authority gets: no supervisor choice, no PIN, nothing to approve. */
+  function expectNoticeAndClose() {
+    const notice = screen.getByRole('dialog', { name: 'Refund Authority Required' });
+    expect(notice.querySelector('input, select')).toBeNull();
+    expect(within(notice).getAllByRole('button').map((b) => b.textContent?.trim())).toEqual(['Close']);
+    expect(screen.queryByText('Refund / Exchange')).toBeNull(); // the refund dialog never opens
+    fireEvent.click(within(notice).getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('dialog', { name: 'Refund Authority Required' })).toBeNull();
+  }
+
+  it('offers no supervisor approval at either refund entry point, with an earlier approval still in memory', () => {
+    refundAllowed = false;
+    render(<MemoryRouter><POS /></MemoryRouter>);
+    fireEvent.click(screen.getByRole('button', { name: /keyboard_return\s*Refund/ })); // entry point 1: the Refund tile
+    expectNoticeAndClose();
+    fireEvent.click(screen.getByRole('button', { name: /receipt_long\s*Orders/ }));
+    fireEvent.click(screen.getByText('INV-R1-0001'));
+    fireEvent.click(screen.getByRole('button', { name: /Initiate Refund/ })); // entry point 2: a paid order
+    expectNoticeAndClose();
+    expect(screen.queryByText('Supervisor Authorization')).toBeNull();
+    expect(staleApprover).not.toHaveBeenCalled();
+    expect(addRefundRecord).not.toHaveBeenCalled();
   });
 });
