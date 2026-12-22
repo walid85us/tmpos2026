@@ -13,7 +13,6 @@ import { fileURLToPath } from 'node:url';
 
 import { PERMISSION_DOMAINS, SUB_PERMISSIONS, isSubPermissionPlanAvailable, tenantRoles } from './accessConfig';
 import {
-  decideSupervisorRefundApproval,
   decideTenantPermission,
   decideTenantSubPermission,
   type TenantDecisionInput,
@@ -50,10 +49,6 @@ function legacyCheckSub(role: EmployeeRole, id: string): boolean {
   if (role.subPermissions && Object.prototype.hasOwnProperty.call(role.subPermissions, id)) return role.subPermissions[id] === true;
   return legacyMeets(parent, def.defaultLevel);
 }
-function legacyRefundAuth(role: EmployeeRole): boolean {
-  if (!legacyMeets(legacyResolve(role, 'refunds'), 'approve')) return false;
-  return !(role.subPermissions && Object.prototype.hasOwnProperty.call(role.subPermissions, 'approve_refunds') && role.subPermissions.approve_refunds !== true);
-}
 
 // ---- the literal client requirements: every checkPermission('<domain>', '<level>') call in shipped src/ ----
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -89,11 +84,6 @@ function evalRole(group: string, role: EmployeeRole, domain: string, held: strin
     rows.push({ group, role: role.id, domain, held, state, check: `checkSubPermission(${s.id})`, money: MONEY.has(s.id),
       before: legacyCheckSub(role, s.id), after: decideTenantSubPermission(inp, s.id) });
   }
-  // The POS supervisor select offers Store Owner and Manager only (POS.tsx supervisor modal).
-  if (domain === 'refunds' && (role.id === 'manager' || role.id === 'store_owner')) {
-    rows.push({ group, role: role.id, domain, held, state, check: 'requestSupervisorRefundAuth', money: true,
-      before: legacyRefundAuth(role), after: decideSupervisorRefundApproval({ ...inp, roles: [role] }, role.id) });
-  }
 }
 const NON_OWNER = tenantRoles.filter((r) => r.id !== 'store_owner');
 for (const base of NON_OWNER) for (const D of PERMISSION_DOMAINS) evalRole('S0-defaults', base, D.id, legacyResolve(base, D.id), 'shipped');
@@ -124,7 +114,8 @@ test('C1. the four reachable-state groups regenerate from current code to the P4
     { defaults: count('S0-defaults'), editedArea: count('S1-edit'), subToggles: count('S1-toggle'), custom: count('S2-custom') },
     // M7A-CUSTOMERS-P7: +3 / +15 / +5 rows for the customers:edit site (3 non-owner roles; 5 Customers levels)
     // M7A-CUSTOMERS-P9: +3 / +15 / +5 rows for the customers:view site (the same arithmetic)
-    { defaults: 265, editedArea: 1547, subToggles: 2598, custom: 514 },
+    // January 2027: −1 / −5 rows — the removed POS supervisor refund approval check (manager, Refunds levels)
+    { defaults: 264, editedArea: 1542, subToggles: 2598, custom: 514 },
   );
 });
 
@@ -162,11 +153,8 @@ test('C4. beyond the four groups: data-driven Create checks and the Store Owner 
 test('C3. every money decision that changes is enumerated, and each is an owner decision', () => {
   const got = changed.map((r) => `${r.group} ${r.role} ${r.domain}=${r.held} ${r.check}: ${r.before ? 'allow' : 'deny'} -> ${r.after ? 'allow' : 'deny'}`).sort();
   assert.deepEqual(got, [
-    // Refund approval converged on approve_refunds (owner decision Q4): the supervisor check's module
-    // minimum is now the catalog's Refunds View, with the explicit grant, so a manager whose Refunds level
-    // was lowered below Approve but whose Approve Refunds grant stands can authorize — as the matrix shows.
-    'S1-edit manager refunds=create requestSupervisorRefundAuth: deny -> allow',
-    'S1-edit manager refunds=view requestSupervisorRefundAuth: deny -> allow',
+    // The POS supervisor refund approval check (requestSupervisorRefundAuth) is removed: supervisor refund
+    // approval is disabled until server-side refund authorization exists, so it has no reachable state here.
     // Custom roles start without money grants (owner decision 2): a level never grants one.
     'S2-custom custom_role refunds=approve checkSubPermission(approve_refunds): allow -> deny',
     'S2-custom custom_role refunds=full checkSubPermission(approve_refunds): allow -> deny',
